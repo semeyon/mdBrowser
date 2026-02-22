@@ -180,6 +180,10 @@ pub async fn resolve(
 }
 
 /// Remove script/style/noscript/svg blocks from HTML before passing to htmd.
+pub fn strip_noise(html: &str) -> String {
+    strip_html_noise(html)
+}
+
 fn strip_html_noise(html: &str) -> String {
     // regex_lite has no backreferences — use one pattern per tag.
     static SCRIPT: OnceLock<regex_lite::Regex> = OnceLock::new();

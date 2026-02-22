@@ -18,4 +18,12 @@ pub enum Command {
     Back,
     /// Reload the current page
     Reload,
+    /// Fetch a URL, convert HTML → Markdown, and save to a file for debugging
+    Dump {
+        /// URL to fetch
+        url: String,
+        /// Output file (default: dump.md)
+        #[arg(short, long, default_value = "dump.md")]
+        output: String,
+    },
 }
