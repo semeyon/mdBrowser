@@ -1,7 +1,7 @@
 use crate::core::navigation::{HistoryEntry, NavHistory};
 use crate::core::renderer::extract_and_rewrite;
 use crate::core::resolver::{
-    classify_input, resolve, ContentSource, InputKind, ResolvedContent, StatusTx,
+    classify_input, host_key, resolve, ContentSource, InputKind, ResolvedContent, StatusTx,
 };
 use crate::error::AppError;
 use crate::search::tavily;
@@ -14,6 +14,7 @@ use ratatui::layout::Position;
 use ratatui::text::Line;
 use ratatui::Terminal;
 use tui_scrollview::ScrollViewState;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -51,6 +52,8 @@ pub struct App {
     /// Monotonically increasing counter. Each start_load bumps it; tasks drop
     /// their result if their captured generation is no longer current.
     load_gen: Arc<AtomicU64>,
+    /// Per-host content source that worked this session (avoids re-probing on same-host nav).
+    host_source_cache: HashMap<String, ContentSource>,
 }
 
 impl App {
@@ -80,6 +83,7 @@ impl App {
             terminal_width: w,
             is_reload: false,
             load_gen: Arc::new(AtomicU64::new(0)),
+            host_source_cache: HashMap::new(),
         }
     }
 
@@ -101,6 +105,10 @@ impl App {
         let tx = self.event_tx.clone();
         let client = self.client.clone();
         let tv_key = self.tavily_key.clone();
+        let host_hint = match classify_input(&input) {
+            InputKind::Url(ref u) => host_key(u).and_then(|k| self.host_source_cache.get(&k).cloned()),
+            InputKind::SearchQuery(_) => None,
+        };
 
         // Relay status strings from the resolver into TuiEvent::Status.
         let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -112,7 +120,7 @@ impl App {
         });
 
         tokio::spawn(async move {
-            let result = load_url(input, client, tv_key, cancel, status_tx).await;
+            let result = load_url(input, client, tv_key, cancel, status_tx, host_hint).await;
             // Discard result if a newer load has already started.
             if load_gen.load(Ordering::Relaxed) == gen {
                 let _ = tx.send(TuiEvent::Loaded(result));
@@ -127,6 +135,11 @@ impl App {
 
         match result {
             Ok(resolved) => {
+                // Remember which source worked for this host (skip for search).
+                if let Some(key) = host_key(&resolved.url) {
+                    self.host_source_cache.insert(key, resolved.source.clone());
+                }
+
                 let (links, _) = extract_and_rewrite(&resolved.markdown);
                 let (lines, link_line_map) =
                     markdown_to_lines(&resolved.markdown, &links, self.terminal_width);
@@ -387,10 +400,11 @@ async fn load_url(
     tavily_key: String,
     _cancel: CancellationToken,
     stx: StatusTx,
+    host_hint: Option<ContentSource>,
 ) -> Result<ResolvedContent, AppError> {
     match classify_input(&input) {
         InputKind::Url(u) => {
-            resolve(&u, &client, &stx, &tavily_key).await
+            resolve(&u, &client, &stx, &tavily_key, host_hint).await
         }
         InputKind::SearchQuery(q) => {
             let results = tavily::search(&client, &tavily_key, &q, 10).await?;

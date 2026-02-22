@@ -74,6 +74,24 @@ pub fn classify_input(input: &str) -> InputKind {
     InputKind::SearchQuery(trimmed.to_string())
 }
 
+/// Normalized host key for session cache: scheme + host + port (if non-default).
+/// Returns None for non-http(s) or parse failure.
+pub fn host_key(url_str: &str) -> Option<String> {
+    let u = Url::parse(url_str).ok()?;
+    let scheme = u.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = u.host_str()?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = u.port().unwrap_or(default_port);
+    if port == default_port {
+        Some(format!("{}://{}", scheme, host))
+    } else {
+        Some(format!("{}://{}:{}", scheme, host, port))
+    }
+}
+
 /// Attempt to GET a text resource at `base_url + path`.
 /// Returns `None` if the response is not 200-OK or has an HTML content-type.
 async fn try_fetch_text(client: &Client, base: &Url, path: &str) -> Option<String> {
@@ -105,14 +123,136 @@ macro_rules! status {
     };
 }
 
+/// Try only the given source (for same-host navigation using session cache).
+/// Returns Ok(Some(content)) on success, Ok(None) when this source doesn't apply or fails.
+async fn try_single_source(
+    url_str: &str,
+    client: &Client,
+    base: &Url,
+    stx: &StatusTx,
+    tavily_key: &str,
+    source: ContentSource,
+) -> Result<Option<ResolvedContent>, AppError> {
+    let out = match source {
+        ContentSource::DirectMd => {
+            if base.path().ends_with(".md") {
+                status!(stx, "Fetching {} (cached: .md)…", url_str);
+                try_fetch_text(client, base, base.path()).await.map(|md| ResolvedContent {
+                    url: url_str.to_string(),
+                    markdown: md,
+                    source: ContentSource::DirectMd,
+                })
+            } else {
+                status!(stx, "Requesting text/markdown (cached)…");
+                try_fetch_markdown(client, url_str).await.map(|md| ResolvedContent {
+                    url: url_str.to_string(),
+                    markdown: md,
+                    source: ContentSource::DirectMd,
+                })
+            }
+        }
+        ContentSource::LlmsTxt => {
+            status!(stx, "Checking /llms.txt (cached)…");
+            if let Some(md) = try_fetch_text(client, base, "/llms.txt").await {
+                Some(ResolvedContent {
+                    url: url_str.to_string(),
+                    markdown: md,
+                    source: ContentSource::LlmsTxt,
+                })
+            } else {
+                status!(stx, "Checking /.well-known/llms.txt (cached)…");
+                try_fetch_text(client, base, "/.well-known/llms.txt").await.map(|md| ResolvedContent {
+                    url: url_str.to_string(),
+                    markdown: md,
+                    source: ContentSource::LlmsTxt,
+                })
+            }
+        }
+        ContentSource::Readme => {
+            status!(stx, "Checking /README.md (cached)…");
+            try_fetch_text(client, base, "/README.md").await.map(|md| ResolvedContent {
+                url: url_str.to_string(),
+                markdown: md,
+                source: ContentSource::Readme,
+            })
+        }
+        ContentSource::DocsMd => {
+            let doc_paths = ["/docs/index.md", "/docs/README.md", "/docs/getting-started.md"];
+            for path in &doc_paths {
+                status!(stx, "Checking {} (cached)…", path);
+                if let Some(md) = try_fetch_text(client, base, path).await {
+                    return Ok(Some(ResolvedContent {
+                        url: url_str.to_string(),
+                        markdown: md,
+                        source: ContentSource::DocsMd,
+                    }));
+                }
+            }
+            None
+        }
+        ContentSource::TavilyExtract => {
+            status!(stx, "Extracting via Tavily (cached)…");
+            match crate::search::tavily::extract(client, tavily_key, url_str).await {
+                Ok(Some(page)) => {
+                    let markdown = if page.title.is_empty() {
+                        page.raw_content
+                    } else {
+                        format!("# {}\n\n{}", page.title, page.raw_content)
+                    };
+                    Some(ResolvedContent {
+                        url: url_str.to_string(),
+                        markdown,
+                        source: ContentSource::TavilyExtract,
+                    })
+                }
+                _ => None,
+            }
+        }
+        ContentSource::HtmlViaHtmd => {
+            status!(stx, "Fetching HTML (cached: htmd)…");
+            let html = fetch_html(client, url_str).await?;
+            let (title, description) = extract_meta(&html);
+            let header = meta_header(title.as_deref(), description.as_deref());
+            status!(stx, "Converting HTML → Markdown…");
+            let clean_html = strip_noise(&html);
+            let raw_md = format!(
+                "{}{}",
+                header,
+                htmd::convert(&clean_html).unwrap_or_else(|_| clean_html)
+            );
+            Some(ResolvedContent {
+                url: url_str.to_string(),
+                markdown: raw_md,
+                source: ContentSource::HtmlViaHtmd,
+            })
+        }
+        ContentSource::Search => return Ok(None),
+    };
+
+    Ok(out)
+}
+
 /// Full resolution pipeline. Steps are tried strictly in order.
+/// When host_hint is Some(source), try that source first (for same-host navigation);
+/// if it fails or returns None, fall back to the full pipeline.
 pub async fn resolve(
     url_str: &str,
     client: &Client,
     stx: &StatusTx,
     tavily_key: &str,
+    host_hint: Option<ContentSource>,
 ) -> Result<ResolvedContent, AppError> {
     let base = Url::parse(url_str).map_err(|_| AppError::InvalidInput(url_str.to_string()))?;
+
+    // Same-host: try only the method that worked for this host first.
+    if let Some(source) = host_hint {
+        if let Ok(Some(content)) =
+            try_single_source(url_str, client, &base, stx, tavily_key, source).await
+        {
+            return Ok(content);
+        }
+        // Hint failed (e.g. different path); fall through to full pipeline.
+    }
 
     // Step 0: direct .md URL
     if base.path().ends_with(".md") {
