@@ -13,7 +13,7 @@ pub enum ContentSource {
     DirectMd,
     Readme,
     DocsMd,
-    HtmlViaLlm,
+    TavilyExtract,
     HtmlViaHtmd,
     Search,
 }
@@ -25,7 +25,7 @@ impl ContentSource {
             ContentSource::DirectMd => ".md",
             ContentSource::Readme => "README.md",
             ContentSource::DocsMd => "docs/*.md",
-            ContentSource::HtmlViaLlm => "htmd→LLM",
+            ContentSource::TavilyExtract => "tavily:html",
             ContentSource::HtmlViaHtmd => "htmd",
             ContentSource::Search => "tavily",
         }
@@ -109,8 +109,8 @@ macro_rules! status {
 pub async fn resolve(
     url_str: &str,
     client: &Client,
-    cancel: tokio_util::sync::CancellationToken,
     stx: &StatusTx,
+    tavily_key: &str,
 ) -> Result<ResolvedContent, AppError> {
     let base = Url::parse(url_str).map_err(|_| AppError::InvalidInput(url_str.to_string()))?;
 
@@ -155,7 +155,30 @@ pub async fn resolve(
         return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::DirectMd });
     }
 
-    // Step 4: HTML → htmd → LLM cleanup (nav last, noise stripped)
+    // Step 4: Tavily extract — server-side HTML→text conversion
+    status!(stx, "Extracting via Tavily…");
+    match crate::search::tavily::extract(client, tavily_key, url_str).await {
+        Ok(Some(page)) => {
+            let markdown = if page.title.is_empty() {
+                page.raw_content
+            } else {
+                format!("# {}\n\n{}", page.title, page.raw_content)
+            };
+            return Ok(ResolvedContent {
+                url: url_str.to_string(),
+                markdown,
+                source: ContentSource::TavilyExtract,
+            });
+        }
+        Ok(None) => {
+            status!(stx, "Tavily returned no content, falling back to htmd…");
+        }
+        Err(e) => {
+            status!(stx, "Tavily extract failed ({}), falling back to htmd…", e);
+        }
+    }
+
+    // Step 5: HTML → htmd fallback
     status!(stx, "Fetching HTML…");
     let html = fetch_html(client, url_str).await?;
 
@@ -163,31 +186,14 @@ pub async fn resolve(
     let header = meta_header(title.as_deref(), description.as_deref());
 
     status!(stx, "Converting HTML → Markdown…");
-    let clean_html = strip_html_noise(&html);
+    let clean_html = strip_noise(&html);
     let raw_md = format!("{}{}", header, htmd::convert(&clean_html).unwrap_or_else(|_| clean_html));
 
-    status!(stx, "Cleaning up with Ollama (qwen3-coder:30b)…");
-    let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(&raw_md, cancel).await {
-        Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
-        Err(e) => {
-            status!(stx, "LLM failed ({}), using raw htmd output…", e);
-            (raw_md, ContentSource::HtmlViaHtmd)
-        }
-        Ok(_) => {
-            status!(stx, "LLM returned empty, using raw htmd output…");
-            (raw_md, ContentSource::HtmlViaHtmd)
-        }
-    };
-
-    Ok(ResolvedContent { url: url_str.to_string(), markdown, source })
+    Ok(ResolvedContent { url: url_str.to_string(), markdown: raw_md, source: ContentSource::HtmlViaHtmd })
 }
 
 /// Remove script/style/noscript/svg blocks from HTML before passing to htmd.
 pub fn strip_noise(html: &str) -> String {
-    strip_html_noise(html)
-}
-
-fn strip_html_noise(html: &str) -> String {
     // regex_lite has no backreferences — use one pattern per tag.
     static SCRIPT: OnceLock<regex_lite::Regex> = OnceLock::new();
     static STYLE: OnceLock<regex_lite::Regex> = OnceLock::new();

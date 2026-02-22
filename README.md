@@ -1,12 +1,11 @@
 # cbrowser
 
-Console-first, keyboard-driven terminal browser. Renders Markdown natively; converts HTML-only sites via LLM.
+Console-first, keyboard-driven terminal browser. Renders Markdown natively; converts HTML-only sites locally via htmd.
 
 ## Requirements
 
 - Rust 1.75+ (`rustup` recommended)
-- `OPENROUTER_API_KEY` — for HTML→Markdown conversion ([openrouter.ai](https://openrouter.ai))
-- `TAVILY_API_KEY` — for phrase search ([tavily.com](https://tavily.com))
+- `TAVILY_API_KEY` — for phrase search and HTML extraction ([tavily.com](https://tavily.com))
 
 ## Build
 
@@ -23,76 +22,97 @@ cp target/release/cbrowser /usr/local/bin/cbrowser
 ## Environment Variables
 
 ```sh
-export OPENROUTER_API_KEY=sk-or-...   # required for HTML-only sites
-export TAVILY_API_KEY=tvly-...        # required for phrase search
-export CBROWSER_LLM_MODEL=google/gemini-flash-1.5  # optional, this is the default
+export TAVILY_API_KEY=tvly-...   # required
 ```
 
 ## Usage
 
 ```sh
-# Open a URL (bare domain, or full URL)
+# Launch TUI (empty start)
+cbrowser
+
+# Open a URL directly (bare domain or full URL)
 cbrowser open modelcontextprotocol.io
 cbrowser open https://github.com/tokio-rs/tokio
 
-# Search by phrase (requires TAVILY_API_KEY)
+# Search by phrase (uses Tavily)
 cbrowser open "rust async runtime comparison"
+
+# Debug: fetch a URL, convert HTML → Markdown, save to file
+cbrowser dump news.ycombinator.com
+cbrowser dump news.ycombinator.com --output hn.md
 ```
 
-Once a page loads you enter an interactive REPL:
+## Keybindings
 
-| Input | Action |
+| Key | Action |
 |---|---|
-| `1`–`N` | Follow indexed link |
-| `back` or `b` | Go back one page |
-| `reload` or `r` | Reload current page |
-| any URL or phrase | Navigate to URL or search |
-| `quit`, `q`, `exit` | Exit |
+| `o` | Open address bar (type URL or search phrase, `Enter` to go) |
+| `b` | Go back |
+| `r` | Reload current page |
+| `Tab` | Select next link |
+| `Shift-Tab` | Select previous link |
+| `Enter` | Follow selected link |
+| `↑` / `k` | Scroll up |
+| `↓` / `j` | Scroll down |
+| `PageUp` / `PageDown` | Scroll by page |
+| `Esc` / `q` | Quit (or cancel load while loading) |
 
-## Test
+Mouse is also supported: click links, scroll wheel to scroll.
 
-### 1. Site with llms.txt (no API keys needed)
+## Content Resolution Order
+
+For any URL, the browser tries sources in this strict order:
+
+1. `/llms.txt` and `/.well-known/llms.txt`
+2. `/README.md`
+3. `/docs/index.md`, `/docs/README.md`, `/docs/getting-started.md`
+4. Content negotiation (`Accept: text/markdown`)
+5. Tavily extract (server-side HTML→text)
+6. Local HTML → Markdown via htmd
+
+## Testing
+
+### 1. Site with llms.txt
 
 ```sh
 cbrowser open modelcontextprotocol.io
 ```
 
-Expected: renders the MCP documentation index with 89 numbered links. Header shows `(llms.txt)`.
+Expected: MCP documentation index with numbered links. Status bar shows `[llms.txt]`.
 
 ### 2. Link navigation
 
-After step 1, at the `>` prompt:
-
-```
-> 40
-```
-
-Expected: navigates to `docs/getting-started/intro.md`, header shows `(.md)`, MCP intro page renders without JSX components.
+Press `Tab` to highlight the first link, keep pressing to move through links, `Enter` to follow.
 
 ### 3. Back navigation
 
-```
-> back
-```
+Press `b` to return to the previous page.
 
-Expected: returns to the MCP index page.
-
-### 4. HTML-only site (requires OPENROUTER_API_KEY)
+### 4. HTML-only site
 
 ```sh
 cbrowser open news.ycombinator.com
 ```
 
-Expected: HN front page rendered as Markdown. Header shows `(HTML→LLM)`.
+Expected: HN front page rendered as Markdown. Status bar shows `[htmd]` or `[tavily:html]`.
 
-### 5. Phrase search (requires TAVILY_API_KEY)
+### 5. Phrase search
 
 ```sh
 cbrowser open "model context protocol getting started"
 ```
 
-Expected: Tavily selects the top result, resolves it, renders the page.
+Expected: Tavily search results page with numbered links to top results.
 
 ### 6. Reload
 
-At any page, type `reload` or `r`. Expected: page re-fetches and re-renders.
+Press `r` on any page. Expected: page re-fetches and re-renders.
+
+### 7. Dump (debug)
+
+```sh
+cbrowser dump modelcontextprotocol.io
+```
+
+Expected: fetches the URL, converts HTML to Markdown, saves to `modelcontextprotocol_io_<timestamp>.md`.

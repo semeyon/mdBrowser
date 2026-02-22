@@ -95,7 +95,3 @@ pub fn extract_and_rewrite(markdown: &str) -> (Vec<IndexedLink>, String) {
     (indexed, rewritten)
 }
 
-/// Extract links without rendering — used when redisplaying cached history entries.
-pub fn extract_links_only(markdown: &str) -> Vec<IndexedLink> {
-    extract_and_rewrite(markdown).0
-}
