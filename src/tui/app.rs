@@ -1,6 +1,6 @@
 use crate::core::navigation::{HistoryEntry, NavHistory};
 use crate::core::renderer::extract_and_rewrite;
-use crate::core::resolver::{classify_input, resolve, InputKind, ResolvedContent};
+use crate::core::resolver::{classify_input, resolve, ContentSource, InputKind, ResolvedContent};
 use crate::error::AppError;
 use crate::search::tavily;
 use crate::tui::events::TuiEvent;
@@ -338,14 +338,37 @@ async fn load_url(
     tavily_key: String,
     _cancel: CancellationToken,
 ) -> Result<ResolvedContent, AppError> {
-    let url = match classify_input(&input) {
-        InputKind::Url(u) => u,
+    match classify_input(&input) {
+        InputKind::Url(u) => resolve(&u, &client).await,
         InputKind::SearchQuery(q) => {
-            tavily::search_top_url(&client, &tavily_key, &q).await?
+            let results = tavily::search(&client, &tavily_key, &q, 10).await?;
+            let markdown = build_search_markdown(&q, &results);
+            Ok(ResolvedContent {
+                url: format!("search:{}", q),
+                markdown,
+                source: ContentSource::Search,
+            })
         }
-    };
+    }
+}
 
-    resolve(&url, &client).await
+fn build_search_markdown(query: &str, results: &[tavily::SearchResult]) -> String {
+    let mut md = format!("# Search: {}\n\n", query);
+    for (i, r) in results.iter().enumerate() {
+        md.push_str(&format!("## {}. [{}]({})\n", i + 1, r.title, r.url));
+        md.push_str(&format!("{}\n\n", r.url));
+        if !r.snippet.is_empty() {
+            md.push_str(&format!("{}\n\n", r.snippet));
+        }
+        if let Some(date) = &r.date {
+            md.push_str(&format!("*{}*  ", date));
+        }
+        if r.score > 0.0 {
+            md.push_str(&format!("*score: {:.2}*\n\n", r.score));
+        }
+        md.push_str("---\n\n");
+    }
+    md
 }
 
 // ── TerminalGuard ─────────────────────────────────────────────────────────────

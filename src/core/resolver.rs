@@ -11,6 +11,7 @@ pub enum ContentSource {
     Readme,
     DocsMd,
     HtmlViaLlm,
+    Search,
 }
 
 impl ContentSource {
@@ -21,6 +22,7 @@ impl ContentSource {
             ContentSource::Readme => "README.md",
             ContentSource::DocsMd => "docs/*.md",
             ContentSource::HtmlViaLlm => "HTML→htmd",
+            ContentSource::Search => "tavily",
         }
     }
 }

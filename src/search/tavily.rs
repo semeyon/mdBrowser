@@ -18,20 +18,31 @@ struct TavilyResponse {
 #[derive(Deserialize)]
 struct TavilyResult {
     url: String,
-    #[allow(dead_code)]
     title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    score: f32,
+    #[serde(default)]
+    published_date: Option<String>,
 }
 
-/// Search Tavily and return the URL of the top result.
-pub async fn search_top_url(
+pub struct SearchResult {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub score: f32,
+    pub date: Option<String>,
+}
+
+/// Search Tavily and return up to `max_results` results with metadata.
+pub async fn search(
     client: &Client,
     api_key: &str,
     query: &str,
-) -> Result<String, AppError> {
-    let body = TavilyRequest {
-        query,
-        max_results: 3,
-    };
+    max_results: u8,
+) -> Result<Vec<SearchResult>, AppError> {
+    let body = TavilyRequest { query, max_results };
 
     let response: TavilyResponse = client
         .post(TAVILY_API_URL)
@@ -43,12 +54,21 @@ pub async fn search_top_url(
         .json()
         .await?;
 
-    response
+    if response.results.is_empty() {
+        return Err(AppError::NoSearchResults {
+            query: query.to_string(),
+        });
+    }
+
+    Ok(response
         .results
         .into_iter()
-        .next()
-        .map(|r| r.url)
-        .ok_or_else(|| AppError::NoSearchResults {
-            query: query.to_string(),
+        .map(|r| SearchResult {
+            url: r.url,
+            title: r.title,
+            snippet: r.content,
+            score: r.score,
+            date: r.published_date,
         })
+        .collect())
 }
