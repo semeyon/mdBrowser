@@ -1,0 +1,421 @@
+use crate::core::navigation::{HistoryEntry, NavHistory};
+use crate::core::renderer::extract_and_rewrite;
+use crate::core::resolver::{classify_input, resolve, InputKind, ResolvedContent};
+use crate::error::AppError;
+use crate::search::tavily;
+use crate::tui::events::TuiEvent;
+use crate::tui::renderer::markdown_to_lines;
+use crate::tui::ui;
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::backend::CrosstermBackend;
+use ratatui::text::Line;
+use ratatui::Terminal;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppMode {
+    Browsing,
+    AddressBar,
+    Loading,
+}
+
+pub struct App {
+    pub mode: AppMode,
+    pub history: NavHistory,
+    pub lines: Vec<Line<'static>>,
+    /// (link_idx_0based, line_idx)
+    pub link_line_map: Vec<(usize, usize)>,
+    pub selected_link: Option<usize>,
+    pub scroll_offset: u16,
+    pub content_height: u16,
+    pub tick_count: usize,
+    pub status_msg: String,
+    pub input_buf: String,
+    pub event_tx: mpsc::UnboundedSender<TuiEvent>,
+    pub cancel_token: Option<CancellationToken>,
+    pub client: reqwest::Client,
+    pub tavily_key: String,
+    pub terminal_width: u16,
+    is_reload: bool,
+}
+
+impl App {
+    pub fn new(
+        event_tx: mpsc::UnboundedSender<TuiEvent>,
+        client: reqwest::Client,
+        tavily_key: String,
+    ) -> Self {
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        App {
+            mode: AppMode::Browsing,
+            history: NavHistory::new(),
+            lines: Vec::new(),
+            link_line_map: Vec::new(),
+            selected_link: None,
+            scroll_offset: 0,
+            content_height: h.saturating_sub(2),
+            tick_count: 0,
+            status_msg: String::new(),
+            input_buf: String::new(),
+            event_tx,
+            cancel_token: None,
+            client,
+            tavily_key,
+            terminal_width: w,
+            is_reload: false,
+        }
+    }
+
+    /// Kick off an async load for `input` (URL or search phrase).
+    pub fn start_load(&mut self, input: String) {
+        if let Some(tok) = self.cancel_token.take() {
+            tok.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.cancel_token = Some(cancel.clone());
+        self.mode = AppMode::Loading;
+        self.status_msg = format!("Loading {}…", input);
+
+        let tx = self.event_tx.clone();
+        let client = self.client.clone();
+        let tv_key = self.tavily_key.clone();
+
+        tokio::spawn(async move {
+            let result = load_url(input, client, tv_key, cancel).await;
+            let _ = tx.send(TuiEvent::Loaded(result));
+        });
+    }
+
+    /// Process a completed load result.
+    pub fn handle_loaded(&mut self, result: Result<ResolvedContent, AppError>) {
+        self.cancel_token = None;
+
+        match result {
+            Ok(resolved) => {
+                // extract_and_rewrite gives us the IndexedLink list for navigation;
+                // we render from the original markdown so Tag::Link events
+                // are used directly — no string-replacement fragility.
+                let (links, _) = extract_and_rewrite(&resolved.markdown);
+                let (lines, link_line_map) =
+                    markdown_to_lines(&resolved.markdown, &links, self.terminal_width);
+
+                self.lines = lines;
+                self.link_line_map = link_line_map;
+                self.selected_link = None;
+                self.scroll_offset = 0;
+                self.status_msg = String::new();
+
+                let entry = HistoryEntry {
+                    url: resolved.url,
+                    markdown: resolved.markdown,
+                    links,
+                    source: resolved.source.label().to_string(),
+                };
+
+                if self.is_reload {
+                    self.history.replace_current(entry);
+                    self.is_reload = false;
+                } else {
+                    self.history.push(entry);
+                }
+
+                self.mode = AppMode::Browsing;
+            }
+            Err(e) => {
+                self.status_msg = format!("Error: {}", e);
+                self.mode = AppMode::Browsing;
+            }
+        }
+    }
+
+    /// Key handler — returns `true` when the caller should quit.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        match self.mode {
+            AppMode::Browsing => self.handle_key_browsing(key),
+            AppMode::AddressBar => self.handle_key_address_bar(key),
+            AppMode::Loading => self.handle_key_loading(key),
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.mode != AppMode::Browsing {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // row 0 = header; rows 1..=content_height = content
+                if mouse.row == 0 || mouse.row as u16 > self.content_height {
+                    return;
+                }
+                let line_idx =
+                    self.scroll_offset as usize + mouse.row as usize - 1;
+
+                // Find the map_idx of the first link on this line and follow it
+                if let Some(map_idx) = self
+                    .link_line_map
+                    .iter()
+                    .position(|&(_, li)| li == line_idx)
+                {
+                    self.selected_link = Some(map_idx);
+                    self.follow_selected_link();
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll(-3),
+            MouseEventKind::ScrollDown => self.scroll(3),
+            _ => {}
+        }
+    }
+
+    fn handle_key_browsing(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('o') => {
+                self.mode = AppMode::AddressBar;
+                self.input_buf.clear();
+            }
+            KeyCode::Char('b') => self.do_back(),
+            KeyCode::Char('r') => {
+                if let Some(url) = self.current_url() {
+                    self.is_reload = true;
+                    self.start_load(url);
+                }
+            }
+            KeyCode::Tab => self.next_link(),
+            KeyCode::BackTab => self.prev_link(),
+            KeyCode::Enter => self.follow_selected_link(),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+            KeyCode::PageUp => self.scroll(-(self.content_height.saturating_sub(1) as i32)),
+            KeyCode::PageDown => self.scroll(self.content_height.saturating_sub(1) as i32),
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_key_address_bar(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => self.mode = AppMode::Browsing,
+            KeyCode::Enter => {
+                let input = std::mem::take(&mut self.input_buf);
+                if !input.is_empty() {
+                    self.start_load(input);
+                } else {
+                    self.mode = AppMode::Browsing;
+                }
+            }
+            KeyCode::Char(c) => self.input_buf.push(c),
+            KeyCode::Backspace => {
+                self.input_buf.pop();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_key_loading(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if let Some(tok) = self.cancel_token.take() {
+                    tok.cancel();
+                }
+                self.mode = AppMode::Browsing;
+                self.status_msg = "Cancelled.".to_string();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    // ── navigation helpers ────────────────────────────────────────────────────
+
+    fn next_link(&mut self) {
+        if self.link_line_map.is_empty() {
+            return;
+        }
+        self.selected_link = Some(match self.selected_link {
+            None => 0,
+            Some(i) => (i + 1) % self.link_line_map.len(),
+        });
+        self.scroll_to_selected();
+    }
+
+    fn prev_link(&mut self) {
+        if self.link_line_map.is_empty() {
+            return;
+        }
+        let last = self.link_line_map.len() - 1;
+        self.selected_link = Some(match self.selected_link {
+            None => last,
+            Some(0) => last,
+            Some(i) => i - 1,
+        });
+        self.scroll_to_selected();
+    }
+
+    fn scroll_to_selected(&mut self) {
+        if let Some(sel) = self.selected_link {
+            if let Some(&(_, line_idx)) = self.link_line_map.get(sel) {
+                let line_idx = line_idx as u16;
+                if line_idx < self.scroll_offset {
+                    self.scroll_offset = line_idx;
+                } else if line_idx >= self.scroll_offset + self.content_height {
+                    self.scroll_offset =
+                        line_idx.saturating_sub(self.content_height / 2);
+                }
+            }
+        }
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        let max = self
+            .lines
+            .len()
+            .saturating_sub(self.content_height as usize) as u16;
+        if delta < 0 {
+            self.scroll_offset = self.scroll_offset.saturating_sub((-delta) as u16);
+        } else {
+            self.scroll_offset = (self.scroll_offset + delta as u16).min(max);
+        }
+    }
+
+    fn do_back(&mut self) {
+        let prev_url = self.history.current().map(|e| e.url.clone());
+        let after = self
+            .history
+            .back()
+            .map(|e| (e.markdown.clone(), e.links.clone()));
+        let after_url = self.history.current().map(|e| e.url.clone());
+
+        if prev_url == after_url {
+            self.status_msg = "Already at beginning of history.".to_string();
+            return;
+        }
+
+        if let Some((markdown, links)) = after {
+            let w = self.terminal_width;
+            let (lines, link_line_map) = markdown_to_lines(&markdown, &links, w);
+            self.lines = lines;
+            self.link_line_map = link_line_map;
+            self.selected_link = None;
+            self.scroll_offset = 0;
+            self.status_msg = String::new();
+        }
+    }
+
+    fn follow_selected_link(&mut self) {
+        let sel = match self.selected_link {
+            Some(s) => s,
+            None => return,
+        };
+        if sel >= self.link_line_map.len() {
+            return;
+        }
+        let (link_idx, _) = self.link_line_map[sel];
+
+        let url_opt: Option<String> = self.history.current().and_then(|e| {
+            e.links.get(link_idx).map(|l| {
+                crate::core::resolver::resolve_link(&e.url, &l.url)
+                    .unwrap_or_else(|| l.url.clone())
+            })
+        });
+
+        if let Some(url) = url_opt {
+            self.start_load(url);
+        }
+    }
+
+    pub fn current_url(&self) -> Option<String> {
+        self.history.current().map(|e| e.url.clone())
+    }
+}
+
+// ── async load task ───────────────────────────────────────────────────────────
+
+async fn load_url(
+    input: String,
+    client: reqwest::Client,
+    tavily_key: String,
+    _cancel: CancellationToken,
+) -> Result<ResolvedContent, AppError> {
+    let url = match classify_input(&input) {
+        InputKind::Url(u) => u,
+        InputKind::SearchQuery(q) => {
+            tavily::search_top_url(&client, &tavily_key, &q).await?
+        }
+    };
+
+    resolve(&url, &client).await
+}
+
+// ── TerminalGuard ─────────────────────────────────────────────────────────────
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen
+        );
+    }
+}
+
+// ── public entry point ────────────────────────────────────────────────────────
+
+pub async fn run(
+    initial_url: Option<String>,
+    client: reqwest::Client,
+    tavily_key: String,
+) -> Result<(), AppError> {
+    crossterm::terminal::enable_raw_mode()?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EnterAlternateScreen,
+        crossterm::event::EnableMouseCapture
+    )?;
+    let _guard = TerminalGuard;
+
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TuiEvent>();
+
+    let tx_clone = event_tx.clone();
+    tokio::spawn(crate::tui::events::event_task(tx_clone));
+
+    let mut app = App::new(event_tx, client, tavily_key);
+
+    if let Some(url) = initial_url {
+        app.start_load(url);
+    }
+
+    loop {
+        terminal.draw(|f| ui::draw(f, &mut app))?;
+
+        match event_rx.recv().await {
+            Some(TuiEvent::Tick) => {
+                app.tick_count = app.tick_count.wrapping_add(1);
+            }
+            Some(TuiEvent::Key(key)) => {
+                if app.handle_key(key) {
+                    break;
+                }
+            }
+            Some(TuiEvent::Mouse(mouse)) => {
+                app.handle_mouse(mouse);
+            }
+            Some(TuiEvent::Resize(w, _h)) => {
+                app.terminal_width = w;
+            }
+            Some(TuiEvent::Loaded(result)) => {
+                app.handle_loaded(result);
+            }
+            None => break,
+        }
+    }
+
+    Ok(())
+}

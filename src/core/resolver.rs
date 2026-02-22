@@ -1,0 +1,208 @@
+use crate::error::AppError;
+use regex_lite::Regex;
+use reqwest::Client;
+use std::sync::OnceLock;
+use url::Url;
+
+#[derive(Debug, Clone)]
+pub enum ContentSource {
+    LlmsTxt,
+    DirectMd,
+    Readme,
+    DocsMd,
+    HtmlViaLlm,
+}
+
+impl ContentSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ContentSource::LlmsTxt => "llms.txt",
+            ContentSource::DirectMd => ".md",
+            ContentSource::Readme => "README.md",
+            ContentSource::DocsMd => "docs/*.md",
+            ContentSource::HtmlViaLlm => "HTML→htmd",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedContent {
+    pub url: String,
+    pub markdown: String,
+    pub source: ContentSource,
+}
+
+static BARE_DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
+
+fn bare_domain_re() -> &'static Regex {
+    BARE_DOMAIN_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[a-z0-9][a-z0-9\-]*(\.[a-z0-9\-]+)+(:[0-9]+)?(/.*)?$").unwrap()
+    })
+}
+
+/// Classify raw user input into either a URL string or a search query string.
+pub enum InputKind {
+    Url(String),
+    SearchQuery(String),
+}
+
+pub fn classify_input(input: &str) -> InputKind {
+    let trimmed = input.trim();
+
+    // Whitespace → search query
+    if trimmed.contains(' ') {
+        return InputKind::SearchQuery(trimmed.to_string());
+    }
+
+    // Valid URL as-is
+    if Url::parse(trimmed).is_ok() {
+        return InputKind::Url(trimmed.to_string());
+    }
+
+    // Bare domain like `example.com` or `modelcontextprotocol.io`
+    if bare_domain_re().is_match(trimmed) {
+        return InputKind::Url(format!("https://{}", trimmed));
+    }
+
+    InputKind::SearchQuery(trimmed.to_string())
+}
+
+/// Attempt to GET a text resource at `base_url + path`.
+/// Returns `None` if the response is not 200-OK or has an HTML content-type.
+async fn try_fetch_text(client: &Client, base: &Url, path: &str) -> Option<String> {
+    let target = base.join(path).ok()?;
+    let resp = client.get(target.as_str()).send().await.ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    // Reject HTML responses (we want plain text / markdown)
+    if let Some(ct) = resp.headers().get("content-type") {
+        let ct_str = ct.to_str().unwrap_or("");
+        if ct_str.contains("text/html") {
+            return None;
+        }
+    }
+
+    let text = resp.text().await.ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+/// Full 4-step resolution pipeline. Steps are tried strictly in order.
+pub async fn resolve(
+    url_str: &str,
+    client: &Client,
+) -> Result<ResolvedContent, AppError> {
+    let base = Url::parse(url_str).map_err(|_| AppError::InvalidInput(url_str.to_string()))?;
+
+    // Step 0: if the URL path already ends in .md, fetch it directly
+    if base.path().ends_with(".md") {
+        if let Some(md) = try_fetch_text(client, &base, base.path()).await {
+            return Ok(ResolvedContent {
+                url: url_str.to_string(),
+                markdown: md,
+                source: ContentSource::DirectMd,
+            });
+        }
+    }
+
+    // Step 1: /llms.txt
+    if let Some(md) = try_fetch_text(client, &base, "/llms.txt").await {
+        return Ok(ResolvedContent {
+            url: url_str.to_string(),
+            markdown: md,
+            source: ContentSource::LlmsTxt,
+        });
+    }
+
+    // Step 1b: /.well-known/llms.txt
+    if let Some(md) = try_fetch_text(client, &base, "/.well-known/llms.txt").await {
+        return Ok(ResolvedContent {
+            url: url_str.to_string(),
+            markdown: md,
+            source: ContentSource::LlmsTxt,
+        });
+    }
+
+    // Step 2: /README.md
+    if let Some(md) = try_fetch_text(client, &base, "/README.md").await {
+        return Ok(ResolvedContent {
+            url: url_str.to_string(),
+            markdown: md,
+            source: ContentSource::Readme,
+        });
+    }
+
+    // Step 3: docs/*.md heuristics
+    let doc_paths = [
+        "/docs/index.md",
+        "/docs/README.md",
+        "/docs/getting-started.md",
+    ];
+    for path in &doc_paths {
+        if let Some(md) = try_fetch_text(client, &base, path).await {
+            return Ok(ResolvedContent {
+                url: url_str.to_string(),
+                markdown: md,
+                source: ContentSource::DocsMd,
+            });
+        }
+    }
+
+    // Step 4: Fetch full HTML → strip noise → htmd deterministic conversion
+    let html = fetch_html(client, url_str).await?;
+    let clean = strip_html_noise(&html);
+    let markdown = htmd::convert(&clean)
+        .unwrap_or_else(|_| clean);
+
+    Ok(ResolvedContent {
+        url: url_str.to_string(),
+        markdown,
+        source: ContentSource::HtmlViaLlm,
+    })
+}
+
+/// Remove script/style/noscript/svg blocks from HTML before passing to htmd.
+fn strip_html_noise(html: &str) -> String {
+    // regex_lite has no backreferences — use one pattern per tag.
+    static SCRIPT: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static STYLE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static NOSCRIPT: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static SVG: OnceLock<regex_lite::Regex> = OnceLock::new();
+
+    let s = SCRIPT
+        .get_or_init(|| regex_lite::Regex::new(r"(?i)<script(\s[^>]*)?>[\s\S]*?</script>").unwrap())
+        .replace_all(html, "");
+    let s = STYLE
+        .get_or_init(|| regex_lite::Regex::new(r"(?i)<style(\s[^>]*)?>[\s\S]*?</style>").unwrap())
+        .replace_all(&s, "");
+    let s = NOSCRIPT
+        .get_or_init(|| regex_lite::Regex::new(r"(?i)<noscript(\s[^>]*)?>[\s\S]*?</noscript>").unwrap())
+        .replace_all(&s, "");
+    SVG
+        .get_or_init(|| regex_lite::Regex::new(r"(?i)<svg(\s[^>]*)?>[\s\S]*?</svg>").unwrap())
+        .replace_all(&s, "")
+        .into_owned()
+}
+
+async fn fetch_html(client: &Client, url: &str) -> Result<String, AppError> {
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(AppError::ResolutionFailed {
+            url: url.to_string(),
+        });
+    }
+    Ok(resp.text().await?)
+}
+
+/// Resolve a link (possibly relative) against a base URL string.
+pub fn resolve_link(base_url: &str, link: &str) -> Option<String> {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|b| b.join(link).ok())
+        .map(|u| u.to_string())
+}
