@@ -2,7 +2,10 @@ use crate::error::AppError;
 use openrouter_rs::api::chat::ChatCompletionRequest;
 use openrouter_rs::types::Role;
 use openrouter_rs::{Message, OpenRouterClient};
+use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+const LLM_TIMEOUT_SECS: u64 = 20;
 
 const MODEL: &str = "arcee-ai/trinity-large-preview:free";
 
@@ -58,6 +61,9 @@ pub async fn cleanup_markdown(
     tokio::select! {
         _ = cancel.cancelled() => {
             Err(AppError::LlmError("LLM request cancelled".to_string()))
+        }
+        _ = tokio::time::sleep(Duration::from_secs(LLM_TIMEOUT_SECS)) => {
+            Err(AppError::LlmError(format!("LLM timed out after {}s", LLM_TIMEOUT_SECS)))
         }
         result = fut => {
             let response = result.map_err(|e| AppError::LlmError(e.to_string()))?;
