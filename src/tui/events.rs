@@ -10,6 +10,7 @@ pub enum TuiEvent {
     Mouse(MouseEvent),
     Resize(u16, u16),
     Tick,
+    Status(String),
     Loaded(Result<ResolvedContent, AppError>),
 }
 

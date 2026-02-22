@@ -2,7 +2,10 @@ use crate::error::AppError;
 use regex_lite::Regex;
 use reqwest::Client;
 use std::sync::OnceLock;
+use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
+
+pub type StatusTx = UnboundedSender<String>;
 
 #[derive(Debug, Clone)]
 pub enum ContentSource {
@@ -96,85 +99,78 @@ async fn try_fetch_text(client: &Client, base: &Url, path: &str) -> Option<Strin
     Some(text)
 }
 
-/// Full 4-step resolution pipeline. Steps are tried strictly in order.
+macro_rules! status {
+    ($tx:expr, $($arg:tt)*) => {
+        let _ = $tx.send(format!($($arg)*));
+    };
+}
+
+/// Full resolution pipeline. Steps are tried strictly in order.
 pub async fn resolve(
     url_str: &str,
     client: &Client,
     openrouter_key: &str,
     cancel: tokio_util::sync::CancellationToken,
+    stx: &StatusTx,
 ) -> Result<ResolvedContent, AppError> {
     let base = Url::parse(url_str).map_err(|_| AppError::InvalidInput(url_str.to_string()))?;
 
-    // Step 0: if the URL path already ends in .md, fetch it directly
+    // Step 0: direct .md URL
     if base.path().ends_with(".md") {
+        status!(stx, "Fetching {}…", url_str);
         if let Some(md) = try_fetch_text(client, &base, base.path()).await {
-            return Ok(ResolvedContent {
-                url: url_str.to_string(),
-                markdown: md,
-                source: ContentSource::DirectMd,
-            });
+            return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::DirectMd });
         }
     }
 
     // Step 1: /llms.txt
+    status!(stx, "Checking /llms.txt…");
     if let Some(md) = try_fetch_text(client, &base, "/llms.txt").await {
-        return Ok(ResolvedContent {
-            url: url_str.to_string(),
-            markdown: md,
-            source: ContentSource::LlmsTxt,
-        });
+        return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::LlmsTxt });
     }
 
     // Step 1b: /.well-known/llms.txt
+    status!(stx, "Checking /.well-known/llms.txt…");
     if let Some(md) = try_fetch_text(client, &base, "/.well-known/llms.txt").await {
-        return Ok(ResolvedContent {
-            url: url_str.to_string(),
-            markdown: md,
-            source: ContentSource::LlmsTxt,
-        });
+        return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::LlmsTxt });
     }
 
     // Step 2: /README.md
+    status!(stx, "Checking /README.md…");
     if let Some(md) = try_fetch_text(client, &base, "/README.md").await {
-        return Ok(ResolvedContent {
-            url: url_str.to_string(),
-            markdown: md,
-            source: ContentSource::Readme,
-        });
+        return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::Readme });
     }
 
     // Step 3: docs/*.md heuristics
-    let doc_paths = [
-        "/docs/index.md",
-        "/docs/README.md",
-        "/docs/getting-started.md",
-    ];
+    let doc_paths = ["/docs/index.md", "/docs/README.md", "/docs/getting-started.md"];
     for path in &doc_paths {
+        status!(stx, "Checking {}…", path);
         if let Some(md) = try_fetch_text(client, &base, path).await {
-            return Ok(ResolvedContent {
-                url: url_str.to_string(),
-                markdown: md,
-                source: ContentSource::DocsMd,
-            });
+            return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::DocsMd });
         }
     }
 
-    // Step 3.5: Request markdown directly via content negotiation
+    // Step 3.5: content negotiation — ask for text/markdown directly
+    status!(stx, "Requesting text/markdown from server…");
     if let Some(md) = try_fetch_markdown(client, url_str).await {
-        return Ok(ResolvedContent {
-            url: url_str.to_string(),
-            markdown: md,
-            source: ContentSource::DirectMd,
-        });
+        return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::DirectMd });
     }
 
-    // Step 4: Fetch HTML → strip noise → LLM restructure, htmd on failure
+    // Step 4: fetch HTML → strip → LLM, htmd fallback
+    status!(stx, "Fetching HTML…");
     let html = fetch_html(client, url_str).await?;
     let clean = strip_html_noise(&html);
 
+    status!(stx, "Converting via LLM…");
     let (markdown, source) = match crate::llm::openrouter::html_to_markdown(openrouter_key, &clean, cancel).await {
         Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
-        _ => {
+        Err(e) => {
+            status!(stx, "LLM failed ({}), falling back to htmd…", e);
+            let md = htmd::convert(&clean).unwrap_or_else(|_| clean);
+            (md, ContentSource::HtmlViaHtmd)
+        }
+        Ok(_) => {
+            status!(stx, "LLM returned empty, falling back to htmd…");
             let md = htmd::convert(&clean).unwrap_or_else(|_| clean);
             (md, ContentSource::HtmlViaHtmd)
         }

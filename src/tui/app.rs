@@ -1,6 +1,6 @@
 use crate::core::navigation::{HistoryEntry, NavHistory};
 use crate::core::renderer::extract_and_rewrite;
-use crate::core::resolver::{classify_input, resolve, ContentSource, InputKind, ResolvedContent};
+use crate::core::resolver::{classify_input, resolve, ContentSource, InputKind, ResolvedContent, StatusTx};
 use crate::error::AppError;
 use crate::search::tavily;
 use crate::tui::events::TuiEvent;
@@ -85,8 +85,17 @@ impl App {
         let or_key = self.openrouter_key.clone();
         let tv_key = self.tavily_key.clone();
 
+        // Relay status strings from the resolver into TuiEvent::Status
+        let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tx_relay = tx.clone();
         tokio::spawn(async move {
-            let result = load_url(input, client, or_key, tv_key, cancel).await;
+            while let Some(msg) = status_rx.recv().await {
+                let _ = tx_relay.send(TuiEvent::Status(msg));
+            }
+        });
+
+        tokio::spawn(async move {
+            let result = load_url(input, client, or_key, tv_key, cancel, status_tx).await;
             let _ = tx.send(TuiEvent::Loaded(result));
         });
     }
@@ -342,9 +351,10 @@ async fn load_url(
     openrouter_key: String,
     tavily_key: String,
     cancel: CancellationToken,
+    stx: StatusTx,
 ) -> Result<ResolvedContent, AppError> {
     match classify_input(&input) {
-        InputKind::Url(u) => resolve(&u, &client, &openrouter_key, cancel).await,
+        InputKind::Url(u) => resolve(&u, &client, &openrouter_key, cancel, &stx).await,
         InputKind::SearchQuery(q) => {
             let results = tavily::search(&client, &tavily_key, &q, 10).await?;
             let markdown = build_search_markdown(&q, &results);
@@ -438,6 +448,9 @@ pub async fn run(
             }
             Some(TuiEvent::Resize(w, _h)) => {
                 app.terminal_width = w;
+            }
+            Some(TuiEvent::Status(msg)) => {
+                app.status_msg = msg;
             }
             Some(TuiEvent::Loaded(result)) => {
                 app.handle_loaded(result);
