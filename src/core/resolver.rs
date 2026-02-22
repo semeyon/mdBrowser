@@ -164,7 +164,7 @@ pub async fn resolve(
     let clean_html = strip_html_noise(&html);
     let raw_md = htmd::convert(&clean_html).unwrap_or_else(|_| clean_html);
 
-    status!(stx, "Cleaning up with LLM (z-ai/glm-4.5-air)…");
+    status!(stx, "Cleaning up with LLM (arcee-ai/trinity-large-preview)…");
     let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(openrouter_key, &raw_md, cancel).await {
         Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
         Err(e) => {

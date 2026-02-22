@@ -4,7 +4,7 @@ use openrouter_rs::types::Role;
 use openrouter_rs::{Message, OpenRouterClient};
 use tokio_util::sync::CancellationToken;
 
-const MODEL: &str = "z-ai/glm-4.5-air:free";
+const MODEL: &str = "arcee-ai/trinity-large-preview:free";
 
 /// Maximum characters of Markdown sent to the LLM.
 const MAX_MD_CHARS: usize = 60_000;
