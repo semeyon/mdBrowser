@@ -5,11 +5,11 @@ use ollama_rs::Ollama;
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_MODEL: &str = "gemma3:latest";
+const DEFAULT_MODEL: &str = "qwen3-coder:30b";
 const LLM_TIMEOUT_SECS: u64 = 40;
 
 /// Maximum characters of Markdown sent to the LLM (~6k tokens).
-const MAX_MD_CHARS: usize = 24_000;
+const MAX_MD_CHARS: usize = 24_0000;
 
 const SYSTEM_PROMPT: &str = "\
 You are a precision extractor for raw markdown/text of a news homepage (example: https://ria.ru/).

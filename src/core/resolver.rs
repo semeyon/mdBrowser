@@ -166,7 +166,7 @@ pub async fn resolve(
     let clean_html = strip_html_noise(&html);
     let raw_md = format!("{}{}", header, htmd::convert(&clean_html).unwrap_or_else(|_| clean_html));
 
-    status!(stx, "Cleaning up with Ollama (gemma3)…");
+    status!(stx, "Cleaning up with Ollama (qwen3-coder:30b)…");
     let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(&raw_md, cancel).await {
         Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
         Err(e) => {
