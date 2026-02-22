@@ -15,7 +15,7 @@ You are a Markdown editor cleaning up a web page converted from HTML.
 Rules:
 - Keep ONLY the main article content or list of articles/posts
 - Remove noise: duplicate nav links, cookie banners, ads, footers, boilerplate
-- Place any navigation links LAST under a \"## Navigation\" heading
+- Place any navigation links after the main content under a \"## Navigation\" heading
 - Preserve all links as [title](url) — do not drop URLs
 - Preserve heading hierarchy
 - No summaries, no added commentary
