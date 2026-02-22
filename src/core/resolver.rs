@@ -157,6 +157,15 @@ pub async fn resolve(
         }
     }
 
+    // Step 3.5: Request markdown directly via content negotiation
+    if let Some(md) = try_fetch_markdown(client, url_str).await {
+        return Ok(ResolvedContent {
+            url: url_str.to_string(),
+            markdown: md,
+            source: ContentSource::DirectMd,
+        });
+    }
+
     // Step 4: Fetch HTML → strip noise → LLM restructure (main content first, nav last)
     let html = fetch_html(client, url_str).await?;
     let clean = strip_html_noise(&html);
@@ -190,6 +199,39 @@ fn strip_html_noise(html: &str) -> String {
         .get_or_init(|| regex_lite::Regex::new(r"(?i)<svg(\s[^>]*)?>[\s\S]*?</svg>").unwrap())
         .replace_all(&s, "")
         .into_owned()
+}
+
+/// Request the URL with Accept: text/markdown, text/plain.
+/// Returns Some only if the server responds with a non-HTML text body.
+async fn try_fetch_markdown(client: &Client, url: &str) -> Option<String> {
+    let resp = client
+        .get(url)
+        .header("Accept", "text/markdown, text/plain;q=0.9, */*;q=0.1")
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    // Accept only if server actually served non-HTML text
+    if ct.contains("text/html") || ct.contains("application/") {
+        return None;
+    }
+
+    let text = resp.text().await.ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
 }
 
 async fn fetch_html(client: &Client, url: &str) -> Result<String, AppError> {
