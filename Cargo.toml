@@ -1,10 +1,10 @@
 [package]
-name = "cbrowser"
+name = "mdbrowser"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "cbrowser"
+name = "mdbrowser"
 path = "src/main.rs"
 
 [dependencies]
@@ -23,7 +23,6 @@ url         = "2"
 regex-lite  = "0.1"
 dotenvy     = "0.15"
 thiserror   = "2"
-ollama-rs = "0.3"
 
 [profile.release]
 strip = true

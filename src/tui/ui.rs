@@ -51,7 +51,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 .unwrap_or_default();
             if url.is_empty() {
                 Line::from(Span::styled(
-                    "  cbrowser — press 'o' to open a URL or search phrase",
+                    "  mdBrowser — press 'o' to open a URL or search phrase",
                     bar_style.fg(Color::DarkGray),
                 ))
             } else {

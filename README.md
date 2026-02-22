@@ -1,4 +1,4 @@
-# cbrowser
+# mdBrowser
 
 Console-first, keyboard-driven terminal browser. Renders Markdown natively; converts HTML-only sites locally via htmd.
 
@@ -13,10 +13,10 @@ Console-first, keyboard-driven terminal browser. Renders Markdown natively; conv
 cargo build --release
 ```
 
-Binary will be at `target/release/cbrowser`. Optionally install to PATH:
+Binary will be at `target/release/mdbrowser`. Optionally install to PATH:
 
 ```sh
-cp target/release/cbrowser /usr/local/bin/cbrowser
+cp target/release/mdbrowser /usr/local/bin/mdbrowser
 ```
 
 ## Environment Variables
@@ -29,18 +29,18 @@ export TAVILY_API_KEY=tvly-...   # required
 
 ```sh
 # Launch TUI (empty start)
-cbrowser
+mdbrowser
 
 # Open a URL directly (bare domain or full URL)
-cbrowser open modelcontextprotocol.io
-cbrowser open https://github.com/tokio-rs/tokio
+mdbrowser open modelcontextprotocol.io
+mdbrowser open https://github.com/tokio-rs/tokio
 
 # Search by phrase (uses Tavily)
-cbrowser open "rust async runtime comparison"
+mdbrowser open "rust async runtime comparison"
 
 # Debug: fetch a URL, convert HTML → Markdown, save to file
-cbrowser dump news.ycombinator.com
-cbrowser dump news.ycombinator.com --output hn.md
+mdbrowser dump news.ycombinator.com
+mdbrowser dump news.ycombinator.com --output hn.md
 ```
 
 ## Keybindings
@@ -76,7 +76,7 @@ For any URL, the browser tries sources in this strict order:
 ### 1. Site with llms.txt
 
 ```sh
-cbrowser open modelcontextprotocol.io
+mdbrowser open modelcontextprotocol.io
 ```
 
 Expected: MCP documentation index with numbered links. Status bar shows `[llms.txt]`.
@@ -92,7 +92,7 @@ Press `b` to return to the previous page.
 ### 4. HTML-only site
 
 ```sh
-cbrowser open news.ycombinator.com
+mdbrowser open news.ycombinator.com
 ```
 
 Expected: HN front page rendered as Markdown. Status bar shows `[htmd]` or `[tavily:html]`.
@@ -100,7 +100,7 @@ Expected: HN front page rendered as Markdown. Status bar shows `[htmd]` or `[tav
 ### 5. Phrase search
 
 ```sh
-cbrowser open "model context protocol getting started"
+mdbrowser open "model context protocol getting started"
 ```
 
 Expected: Tavily search results page with numbered links to top results.
@@ -112,7 +112,7 @@ Press `r` on any page. Expected: page re-fetches and re-renders.
 ### 7. Dump (debug)
 
 ```sh
-cbrowser dump modelcontextprotocol.io
+mdbrowser dump modelcontextprotocol.io
 ```
 
 Expected: fetches the URL, converts HTML to Markdown, saves to `modelcontextprotocol_io_<timestamp>.md`.

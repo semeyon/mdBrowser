@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "cbrowser", about = "Console-first, keyboard-driven terminal browser")]
+#[command(name = "mdbrowser", about = "Console-first, keyboard-driven terminal browser")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,

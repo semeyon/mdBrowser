@@ -1,5 +1,5 @@
-use cbrowser::cli::{Cli, Command};
-use cbrowser::tui;
+use mdbrowser::cli::{Cli, Command};
+use mdbrowser::tui;
 use clap::Parser;
 use reqwest::Client;
 
@@ -10,7 +10,7 @@ async fn main() {
     let cli = Cli::parse();
 
     let client = Client::builder()
-        .user_agent("cbrowser/0.1")
+        .user_agent("mdbrowser/0.1")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("Failed to build HTTP client");
@@ -40,12 +40,12 @@ async fn main() {
 }
 
 async fn run_dump(client: &Client, url: &str, output: Option<&str>) {
-    use cbrowser::core::resolver::classify_input;
+    use mdbrowser::core::resolver::classify_input;
 
     // Normalise bare domains like `github.com`
     let url = match classify_input(url) {
-        cbrowser::core::resolver::InputKind::Url(u) => u,
-        cbrowser::core::resolver::InputKind::SearchQuery(_) => {
+        mdbrowser::core::resolver::InputKind::Url(u) => u,
+        mdbrowser::core::resolver::InputKind::SearchQuery(_) => {
             eprintln!("Error: '{}' looks like a search query, not a URL.", url);
             std::process::exit(1);
         }
@@ -75,9 +75,9 @@ async fn run_dump(client: &Client, url: &str, output: Option<&str>) {
     };
 
     eprintln!("Converting HTML → Markdown…");
-    let (title, description) = cbrowser::core::resolver::extract_meta(&html);
-    let header = cbrowser::core::resolver::meta_header(title.as_deref(), description.as_deref());
-    let clean = cbrowser::core::resolver::strip_noise(&html);
+    let (title, description) = mdbrowser::core::resolver::extract_meta(&html);
+    let header = mdbrowser::core::resolver::meta_header(title.as_deref(), description.as_deref());
+    let clean = mdbrowser::core::resolver::strip_noise(&html);
     let markdown = format!("{}{}", header, htmd::convert(&clean).unwrap_or_else(|_| clean));
 
     match std::fs::write(&output_path, &markdown) {
