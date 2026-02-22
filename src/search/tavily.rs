@@ -2,7 +2,10 @@ use crate::error::AppError;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-const TAVILY_API_URL: &str = "https://api.tavily.com/search";
+const TAVILY_SEARCH_URL: &str = "https://api.tavily.com/search";
+const TAVILY_EXTRACT_URL: &str = "https://api.tavily.com/extract";
+
+// ── Search ────────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct TavilyRequest<'a> {
@@ -45,7 +48,7 @@ pub async fn search(
     let body = TavilyRequest { query, max_results };
 
     let response: TavilyResponse = client
-        .post(TAVILY_API_URL)
+        .post(TAVILY_SEARCH_URL)
         .bearer_auth(api_key)
         .json(&body)
         .send()
@@ -71,4 +74,58 @@ pub async fn search(
             date: r.published_date,
         })
         .collect())
+}
+
+// ── Extract ───────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct ExtractRequest<'a> {
+    urls: [&'a str; 1],
+}
+
+#[derive(Deserialize)]
+struct ExtractResponse {
+    results: Vec<ExtractResult>,
+}
+
+#[derive(Deserialize)]
+struct ExtractResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    raw_content: String,
+}
+
+pub struct ExtractedPage {
+    pub title: String,
+    pub raw_content: String,
+}
+
+/// Extract full text content of a URL via Tavily's extract endpoint.
+/// Returns `None` if the URL yields no usable content.
+pub async fn extract(
+    client: &Client,
+    api_key: &str,
+    url: &str,
+) -> Result<Option<ExtractedPage>, AppError> {
+    let body = ExtractRequest { urls: [url] };
+
+    let response: ExtractResponse = client
+        .post(TAVILY_EXTRACT_URL)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    Ok(response
+        .results
+        .into_iter()
+        .find(|r| !r.raw_content.trim().is_empty())
+        .map(|r| ExtractedPage {
+            title: r.title,
+            raw_content: r.raw_content,
+        }))
 }

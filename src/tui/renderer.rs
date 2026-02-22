@@ -3,22 +3,15 @@ use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Convert markdown into ratatui Lines.
+/// Convert markdown into ratatui Lines, pre-wrapped at `width` columns.
 ///
-/// `links` is the IndexedLink list from `extract_and_rewrite`. The function
-/// uses it to resolve link indices from URLs so it can emit `[N] title` in
-/// cyan+underline for every link.
-///
-/// Pass the **original** (non-rewritten) markdown — links are handled
-/// directly via pulldown-cmark Tag::Link events, so the string-replacement
-/// rewrite step is not needed for rendering.
-///
-/// Returns (lines, link_line_map) where link_line_map entries are
-/// (link_idx_0based, line_idx).
+/// Pre-wrapping (rather than relying on ratatui's Paragraph wrap) keeps
+/// `link_line_map` indices aligned with physical terminal rows, so
+/// scroll-to-selected and link highlighting are always correct.
 pub fn markdown_to_lines(
     markdown: &str,
     links: &[IndexedLink],
-    _width: u16,
+    width: u16,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let parser = Parser::new(markdown);
 
@@ -32,15 +25,13 @@ pub fn markdown_to_lines(
     let mut in_code_block = false;
     let mut list_indent: u32 = 0;
 
-    // Link state: set to Some(link_idx_0based) while inside a Tag::Link node
+    // Link state
     let mut in_link: Option<usize> = None;
-    // Track whether the [N] prefix has been emitted for the current link
-    // (a link can contain multiple Text events)
     let mut link_prefix_emitted = false;
 
     for event in parser {
         match event {
-            // ── Block starts ──────────────────────────────────────────────
+            // ── Block starts ─────────────────────────────────────────────────
             Event::Start(Tag::Heading { level, .. }) => {
                 flush_line(&mut lines, &mut current_spans);
                 heading_level = Some(level);
@@ -71,11 +62,10 @@ pub fn markdown_to_lines(
             Event::Start(Tag::Strong) => strong = true,
             Event::Start(Tag::Emphasis) => emphasis = true,
 
-            // ── Link start: emit [N] prefix ───────────────────────────────
+            // ── Link start ───────────────────────────────────────────────────
             Event::Start(Tag::Link { dest_url, .. }) => {
                 let base = build_style(heading_level, strong, emphasis);
                 let ls = link_style(base);
-                // Look up index by URL (same pulldown-cmark encoding used in extract_and_rewrite)
                 let idx = links.iter().position(|l| l.url == dest_url.as_ref());
                 if let Some(i) = idx {
                     link_line_map.push((i, lines.len()));
@@ -87,7 +77,7 @@ pub fn markdown_to_lines(
 
             Event::Start(Tag::Image { .. }) => {}
 
-            // ── Block ends ────────────────────────────────────────────────
+            // ── Block ends ───────────────────────────────────────────────────
             Event::End(TagEnd::Heading(_)) => {
                 flush_line(&mut lines, &mut current_spans);
                 lines.push(Line::default());
@@ -128,7 +118,7 @@ pub fn markdown_to_lines(
             }
             Event::End(TagEnd::Image) => {}
 
-            // ── Inline content ────────────────────────────────────────────
+            // ── Inline content ───────────────────────────────────────────────
             Event::Text(text) => {
                 let text_str = text.to_string();
 
@@ -143,10 +133,7 @@ pub fn markdown_to_lines(
                         }
                     }
                 } else if in_link.is_some() {
-                    // Text inside a link node — style as cyan+underline
                     let base = build_style(heading_level, strong, emphasis);
-                    // If [N] was already emitted, also record this line position
-                    // (handles multi-event link titles)
                     if !link_prefix_emitted {
                         if let Some(idx) = in_link {
                             link_line_map.push((idx, lines.len()));
@@ -156,14 +143,17 @@ pub fn markdown_to_lines(
                     current_spans.push(Span::styled(text_str, link_style(base)));
                 } else {
                     let base = build_style(heading_level, strong, emphasis);
-                    let line_idx = lines.len();
-                    push_text_spans(&text_str, base, line_idx, &mut current_spans);
+                    if !text_str.is_empty() {
+                        current_spans.push(Span::styled(text_str, base));
+                    }
                 }
             }
 
             Event::Code(text) => {
-                let style = Style::default().fg(Color::Yellow);
-                current_spans.push(Span::styled(text.to_string(), style));
+                current_spans.push(Span::styled(
+                    text.to_string(),
+                    Style::default().fg(Color::Yellow),
+                ));
             }
 
             Event::SoftBreak => {
@@ -177,7 +167,7 @@ pub fn markdown_to_lines(
             Event::Rule => {
                 flush_line(&mut lines, &mut current_spans);
                 lines.push(Line::from(Span::styled(
-                    "─".repeat(60),
+                    "─".repeat(width.max(8) as usize),
                     Style::default().fg(Color::DarkGray),
                 )));
             }
@@ -188,10 +178,120 @@ pub fn markdown_to_lines(
 
     flush_line(&mut lines, &mut current_spans);
 
-    (lines, link_line_map)
+    // Post-process: word-wrap logical lines to terminal width so that
+    // link_line_map indices always refer to physical terminal rows.
+    wrap_lines(lines, link_line_map, width)
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// ── Word-wrap post-processor ──────────────────────────────────────────────────
+
+fn wrap_lines(
+    lines: Vec<Line<'static>>,
+    link_line_map: Vec<(usize, usize)>,
+    width: u16,
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+    if width < 8 {
+        return (lines, link_line_map);
+    }
+    let w = width as usize;
+
+    // logical_to_first_visual[i] = first visual row index for logical line i
+    let mut logical_to_first_visual: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut visual_lines: Vec<Line<'static>> = Vec::new();
+
+    for line in lines {
+        logical_to_first_visual.push(visual_lines.len());
+        visual_lines.extend(wrap_one_line(line, w));
+    }
+
+    let visual_map = link_line_map
+        .into_iter()
+        .map(|(link_idx, logical_idx)| {
+            let visual_idx = logical_to_first_visual
+                .get(logical_idx)
+                .copied()
+                .unwrap_or(0);
+            (link_idx, visual_idx)
+        })
+        .collect();
+
+    (visual_lines, visual_map)
+}
+
+/// Split a single ratatui `Line` into multiple visual lines of at most `width` chars,
+/// breaking at word boundaries where possible.
+fn wrap_one_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let total_chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total_chars == 0 || total_chars <= width {
+        return vec![line];
+    }
+
+    // Flatten to (char, Style) pairs to make splitting across span boundaries trivial.
+    let mut flat: Vec<(char, Style)> = Vec::with_capacity(total_chars);
+    for span in &line.spans {
+        let style = span.style;
+        for ch in span.content.chars() {
+            flat.push((ch, style));
+        }
+    }
+
+    let mut result: Vec<Line<'static>> = Vec::new();
+    let mut pos = 0;
+
+    while pos < flat.len() {
+        let end = (pos + width).min(flat.len());
+
+        // Find the last space within [pos, end) so we can break cleanly.
+        let break_at = if end == flat.len() {
+            end
+        } else {
+            flat[pos..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (c, _))| *c == ' ')
+                .map(|(i, _)| pos + i)
+                .filter(|&i| i > pos) // don't break on the very first char
+                .unwrap_or(end) // force-break if no space
+        };
+
+        result.push(Line::from(group_into_spans(&flat[pos..break_at])));
+
+        // Skip the space we broke on.
+        pos = break_at;
+        if pos < flat.len() && flat[pos].0 == ' ' {
+            pos += 1;
+        }
+    }
+
+    if result.is_empty() {
+        result.push(Line::default());
+    }
+    result
+}
+
+/// Re-assemble a flat `(char, Style)` slice into `Span`s, merging adjacent chars
+/// that share the same style.
+fn group_into_spans(flat: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if flat.is_empty() {
+        return spans;
+    }
+    let mut start = 0;
+    while start < flat.len() {
+        let style = flat[start].1;
+        let mut end = start + 1;
+        while end < flat.len() && flat[end].1 == style {
+            end += 1;
+        }
+        let text: String = flat[start..end].iter().map(|(c, _)| *c).collect();
+        spans.push(Span::styled(text, style));
+        start = end;
+    }
+    spans
+}
+
+// ── Style helpers ──────────────────────────────────────────────────────────────
 
 fn flush_line(lines: &mut Vec<Line<'static>>, spans: &mut Vec<Span<'static>>) {
     if !spans.is_empty() {
@@ -203,9 +303,7 @@ fn build_style(heading: Option<HeadingLevel>, strong: bool, emphasis: bool) -> S
     if let Some(level) = heading {
         let base = Style::default().add_modifier(Modifier::BOLD);
         return match level {
-            HeadingLevel::H1 => base
-                .add_modifier(Modifier::UNDERLINED)
-                .fg(Color::White),
+            HeadingLevel::H1 => base.add_modifier(Modifier::UNDERLINED).fg(Color::White),
             HeadingLevel::H2 => base.fg(Color::White),
             _ => base.fg(Color::Gray),
         };
@@ -222,17 +320,4 @@ fn build_style(heading: Option<HeadingLevel>, strong: bool, emphasis: bool) -> S
 
 fn link_style(base: Style) -> Style {
     base.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED)
-}
-
-/// Emit styled spans for plain text (outside of any link node).
-/// No link detection needed here since links are handled via Tag::Link events.
-fn push_text_spans(
-    text: &str,
-    base: Style,
-    _line_idx: usize,
-    spans: &mut Vec<Span<'static>>,
-) {
-    if !text.is_empty() {
-        spans.push(Span::styled(text.to_string(), base));
-    }
 }

@@ -1,130 +1,206 @@
 use crate::tui::app::{App, AppMode};
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Paragraph, Padding};
 use ratatui::Frame;
+use tui_scrollview::{ScrollView, ScrollbarVisibility};
 
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// URL bar background — a subtle dark strip like a browser address bar.
-const URL_BAR_BG: Color = Color::DarkGray;
+// Layout: minimal spacing so content is visible (border=1 each side, padding=1 each side).
+const LAYOUT_MARGIN: u16 = 1;
+const BLOCK_GAP: u16 = 1;
+const BLOCK_PADDING: u16 = 1;
+
+/// Derive a display title from current page markdown (first "# " or "title: " line).
+fn page_title_from_markdown(markdown: &str) -> Option<String> {
+    for line in markdown.lines() {
+        let t = line.trim();
+        if t.starts_with("title:") {
+            return Some(t.trim_start_matches("title:").trim().to_string());
+        }
+        if t.starts_with("# ") {
+            return Some(t.trim_start_matches("# ").trim().to_string());
+        }
+    }
+    None
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let inner = area.inner(Margin::new(LAYOUT_MARGIN, LAYOUT_MARGIN));
 
-    // Layout: content takes all space; url-bar and hints are pinned to the bottom.
+    // Three blocks with gaps. Title/bottom: border(2) + padding(2) + 2 lines = 6 rows each.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(0),    // content
-            Constraint::Length(1), // url / address bar
-            Constraint::Length(1), // hints / loading status
+            Constraint::Length(6),
+            Constraint::Length(BLOCK_GAP),
+            Constraint::Min(6),
+            Constraint::Length(BLOCK_GAP),
+            Constraint::Length(6),
         ])
-        .split(area);
+        .split(inner);
 
-    let content_area = chunks[0];
-    let url_area = chunks[1];
-    let hints_area = chunks[2];
+    let title_chunk = chunks[0];
+    let content_chunk = chunks[2];
+    let bottom_chunk = chunks[4];
 
-    // Keep content_height in sync (visual rows, matches pre-wrapped lines).
-    app.content_height = content_area.height;
+    let block_padding = Padding::uniform(BLOCK_PADDING);
+    let border_style = Style::default().fg(Color::DarkGray);
 
-    // ── Content ───────────────────────────────────────────────────────────────
-    // Lines are already word-wrapped in the renderer, so no Paragraph wrap needed.
-    let display_lines = build_display_lines(app);
-    f.render_widget(
-        Paragraph::new(display_lines).scroll((app.scroll_offset, 0)),
-        content_area,
-    );
+    // ── 1. Page title block: URL + title (if exists) ───────────────────────────
+    let title_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .padding(block_padding)
+        .title(" Page ");
+    let title_inner = title_block.inner(title_chunk);
+    f.render_widget(title_block, title_chunk);
 
-    // ── URL / address bar ─────────────────────────────────────────────────────
-    let bar_style = Style::default().bg(URL_BAR_BG);
-
-    let url_line = match app.mode {
-        AppMode::Browsing => {
+    let (url_line, title_opt) = match app.mode {
+        AppMode::Loading => (
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", SPINNER[app.tick_count % SPINNER.len()]),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(
+                    app.loading_url.as_str(),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            None,
+        ),
+        _ => {
             let url = app.current_url().unwrap_or_default();
             let source = app
                 .history
                 .current()
-                .map(|e| format!("  [{}] ", e.source))
+                .map(|e| format!("  [{}]", e.source))
                 .unwrap_or_default();
-            if url.is_empty() {
+            let line = if url.is_empty() {
                 Line::from(Span::styled(
-                    "  mdBrowser — press 'o' to open a URL or search phrase",
-                    bar_style.fg(Color::DarkGray),
+                    "mdBrowser — press 'o' to open URL or search",
+                    Style::default().fg(Color::DarkGray),
                 ))
             } else {
                 Line::from(vec![
-                    Span::styled(" ", bar_style),
-                    Span::styled(url, bar_style.fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    Span::styled(source, bar_style.fg(Color::Gray)),
+                    Span::styled(url, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(source, Style::default().fg(Color::Gray)),
+                ])
+            };
+            let title_opt = app
+                .history
+                .current()
+                .and_then(|e| page_title_from_markdown(&e.markdown));
+            (line, title_opt)
+        }
+    };
+
+    let mut title_lines = vec![url_line];
+    if let Some(t) = title_opt {
+        if !t.is_empty() {
+            title_lines.push(Line::from(Span::styled(
+                t,
+                Style::default().fg(Color::White).add_modifier(Modifier::ITALIC),
+            )));
+        }
+    }
+    f.render_widget(Paragraph::new(title_lines), title_inner);
+
+    // ── 2. Content block: ScrollView with scrollbar ────────────────────────────
+    let content_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .padding(block_padding)
+        .title(" Content ");
+    let content_inner = content_block.inner(content_chunk);
+    f.render_widget(content_block, content_chunk);
+
+    app.content_height = content_inner.height;
+    app.content_region_y = content_inner.y;
+
+    let display_lines = build_display_lines(app);
+    let content_height = display_lines.len().min(u16::MAX as usize) as u16;
+    let content_width = content_inner.width;
+    let mut scroll_view = ScrollView::new(Size::new(content_width, content_height))
+        .vertical_scrollbar_visibility(ScrollbarVisibility::Automatic)
+        .horizontal_scrollbar_visibility(ScrollbarVisibility::Never);
+    let content_rect = Rect::new(0, 0, content_width, content_height);
+    scroll_view.render_widget(Paragraph::new(display_lines), content_rect);
+    f.render_stateful_widget(scroll_view, content_inner, &mut app.scroll_view_state);
+
+    // ── 3. Bottom block: input + hotkey help ───────────────────────────────────
+    let bottom_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .padding(block_padding)
+        .title(" Input & Help ");
+    let bottom_inner = bottom_block.inner(bottom_chunk);
+    f.render_widget(bottom_block, bottom_chunk);
+
+    // Input line (URL bar or prompt)
+    let url_line = match app.mode {
+        AppMode::Browsing => {
+            let url = app.current_url().unwrap_or_default();
+            if url.is_empty() {
+                Line::from(Span::styled(
+                    "  (no page)  Press 'o' to open a URL or search phrase",
+                    Style::default().fg(Color::DarkGray),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled(" URL: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(url, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                 ])
             }
         }
-
-        AppMode::Loading => {
-            let spinner = SPINNER[app.tick_count % SPINNER.len()];
-            Line::from(vec![
-                Span::styled(
-                    format!(" {} ", spinner),
-                    bar_style.fg(Color::Yellow),
-                ),
-                Span::styled(
-                    app.loading_url.clone(),
-                    bar_style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ),
-            ])
-        }
-
+        AppMode::Loading => Line::from(vec![
+            Span::styled(" Loading: ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                app.loading_url.as_str(),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+        ]),
         AppMode::AddressBar => Line::from(vec![
-            Span::styled(" > ", bar_style.fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::styled(app.input_buf.clone(), bar_style.fg(Color::White)),
+            Span::styled(" > ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(app.input_buf.as_str(), Style::default().fg(Color::White)),
         ]),
     };
 
-    f.render_widget(Paragraph::new(url_line).style(bar_style), url_area);
-
-    // ── Hints / status bar ────────────────────────────────────────────────────
+    // Hints line
     let hints_line = match app.mode {
-        AppMode::Loading => {
-            let msg = if app.status_msg.is_empty() {
-                "Loading…".to_string()
-            } else {
-                app.status_msg.clone()
-            };
-            Line::from(vec![
-                Span::styled(format!(" {}", msg), Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    "   Esc to cancel",
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-        }
-
+        AppMode::Loading => Line::from(vec![
+            Span::styled(
+                app.status_msg.as_str().trim(),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled("   Esc: cancel", Style::default().fg(Color::DarkGray)),
+        ]),
         AppMode::AddressBar => Line::from(Span::styled(
-            "  Enter: open   Esc: cancel",
+            " Enter: open   Esc: cancel",
             Style::default().fg(Color::DarkGray),
         )),
-
-        AppMode::Browsing => {
-            let text = if !app.status_msg.is_empty() {
-                format!(" {}", app.status_msg)
-            } else {
+        AppMode::Browsing => Line::from(Span::styled(
+            if app.status_msg.is_empty() {
                 " o:open  b:back  r:reload  Tab:next-link  Enter:follow  j/k:scroll  q:quit"
-                    .to_string()
-            };
-            Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
-        }
+            } else {
+                app.status_msg.trim()
+            },
+            Style::default().fg(Color::DarkGray),
+        )),
     };
 
-    f.render_widget(Paragraph::new(hints_line), hints_area);
+    let bottom_paragraph = Paragraph::new(vec![url_line, hints_line]);
+    f.render_widget(bottom_paragraph, bottom_inner);
 
-    // ── Hardware cursor (address bar) ─────────────────────────────────────────
+    // Hardware cursor (address bar)
     if app.mode == AppMode::AddressBar {
-        // " > " is 3 chars; cursor goes right after the typed text.
-        let x = url_area.x + 3 + app.input_buf.chars().count() as u16;
-        f.set_cursor_position((x, url_area.y));
+        let x = bottom_inner.x + 3 + app.input_buf.chars().count() as u16;
+        let y = bottom_inner.y;
+        f.set_cursor_position((x, y));
     }
 }
 
