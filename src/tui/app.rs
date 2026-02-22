@@ -35,7 +35,6 @@ pub struct App {
     pub event_tx: mpsc::UnboundedSender<TuiEvent>,
     pub cancel_token: Option<CancellationToken>,
     pub client: reqwest::Client,
-    pub openrouter_key: String,
     pub tavily_key: String,
     pub terminal_width: u16,
     is_reload: bool,
@@ -45,7 +44,6 @@ impl App {
     pub fn new(
         event_tx: mpsc::UnboundedSender<TuiEvent>,
         client: reqwest::Client,
-        openrouter_key: String,
         tavily_key: String,
     ) -> Self {
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -63,7 +61,6 @@ impl App {
             event_tx,
             cancel_token: None,
             client,
-            openrouter_key,
             tavily_key,
             terminal_width: w,
             is_reload: false,
@@ -82,7 +79,6 @@ impl App {
 
         let tx = self.event_tx.clone();
         let client = self.client.clone();
-        let or_key = self.openrouter_key.clone();
         let tv_key = self.tavily_key.clone();
 
         // Relay status strings from the resolver into TuiEvent::Status
@@ -95,7 +91,7 @@ impl App {
         });
 
         tokio::spawn(async move {
-            let result = load_url(input, client, or_key, tv_key, cancel, status_tx).await;
+            let result = load_url(input, client, tv_key, cancel, status_tx).await;
             let _ = tx.send(TuiEvent::Loaded(result));
         });
     }
@@ -348,13 +344,12 @@ impl App {
 async fn load_url(
     input: String,
     client: reqwest::Client,
-    openrouter_key: String,
     tavily_key: String,
     cancel: CancellationToken,
     stx: StatusTx,
 ) -> Result<ResolvedContent, AppError> {
     match classify_input(&input) {
-        InputKind::Url(u) => resolve(&u, &client, &openrouter_key, cancel, &stx).await,
+        InputKind::Url(u) => resolve(&u, &client, cancel, &stx).await,
         InputKind::SearchQuery(q) => {
             let results = tavily::search(&client, &tavily_key, &q, 10).await?;
             let markdown = build_search_markdown(&q, &results);
@@ -406,7 +401,6 @@ impl Drop for TerminalGuard {
 pub async fn run(
     initial_url: Option<String>,
     client: reqwest::Client,
-    openrouter_key: String,
     tavily_key: String,
 ) -> Result<(), AppError> {
     crossterm::terminal::enable_raw_mode()?;
@@ -425,7 +419,7 @@ pub async fn run(
     let tx_clone = event_tx.clone();
     tokio::spawn(crate::tui::events::event_task(tx_clone));
 
-    let mut app = App::new(event_tx, client, openrouter_key, tavily_key);
+    let mut app = App::new(event_tx, client, tavily_key);
 
     if let Some(url) = initial_url {
         app.start_load(url);

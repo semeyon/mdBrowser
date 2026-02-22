@@ -23,7 +23,7 @@ url         = "2"
 regex-lite  = "0.1"
 dotenvy     = "0.15"
 thiserror   = "2"
-openrouter-rs = "0.4"
+ollama-rs = "0.3"
 
 [profile.release]
 strip = true

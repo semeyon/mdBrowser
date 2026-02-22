@@ -9,13 +9,6 @@ async fn main() {
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
 
-    let openrouter_key = match std::env::var("OPENROUTER_API_KEY") {
-        Ok(k) if !k.is_empty() => k,
-        _ => {
-            eprintln!("Error: OPENROUTER_API_KEY is not set.");
-            std::process::exit(1);
-        }
-    };
     let tavily_key = match std::env::var("TAVILY_API_KEY") {
         Ok(k) if !k.is_empty() => k,
         _ => {
@@ -35,7 +28,7 @@ async fn main() {
         _ => None,
     };
 
-    if let Err(e) = tui::app::run(initial_url, client, openrouter_key, tavily_key).await {
+    if let Err(e) = tui::app::run(initial_url, client, tavily_key).await {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }

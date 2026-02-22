@@ -109,7 +109,6 @@ macro_rules! status {
 pub async fn resolve(
     url_str: &str,
     client: &Client,
-    openrouter_key: &str,
     cancel: tokio_util::sync::CancellationToken,
     stx: &StatusTx,
 ) -> Result<ResolvedContent, AppError> {
@@ -164,8 +163,8 @@ pub async fn resolve(
     let clean_html = strip_html_noise(&html);
     let raw_md = htmd::convert(&clean_html).unwrap_or_else(|_| clean_html);
 
-    status!(stx, "Cleaning up with LLM (arcee-ai/trinity-large-preview)…");
-    let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(openrouter_key, &raw_md, cancel).await {
+    status!(stx, "Cleaning up with Ollama (gemma3)…");
+    let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(&raw_md, cancel).await {
         Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
         Err(e) => {
             status!(stx, "LLM failed ({}), using raw htmd output…", e);
