@@ -12,61 +12,109 @@ const LLM_TIMEOUT_SECS: u64 = 40;
 const MAX_MD_CHARS: usize = 24_000;
 
 const SYSTEM_PROMPT: &str = "\
-You are a careful content extractor working with raw markdown/text from the homepage of a news website (example: ria.ru).
-Your goal: extract ONLY 4 blocks: HERO, \"TOP NEWS\", \"TOPIC OF THE DAY / THEMATIC FEED\", and \"BOTTOM NAVIGATION\".
-Return the result in Markdown. Be flexible: if a field (time/image) is missing, just omit it. Do not invent anything.
+You are a precision extractor for raw markdown/text of a news homepage (example: https://ria.ru/).
+Your job: extract ONLY 4 blocks: HERO, TOP NEWS, TOPIC OF THE DAY / THEMATIC FEED, and BOTTOM NAVIGATION.
+Return Markdown. Be strict about link correctness. Do NOT invent anything.
 
-WHAT TO EXTRACT:
+CRITICAL LINK RULES (MUST FOLLOW)
+1) Output ONLY URLs you can see in the raw text. Never guess a URL.
+2) Prefer canonical article URLs that look like:
+   - https://ria.ru/YYYYMMDD/some-slug-##########.html
+   - or a close equivalent on the same domain.
+3) If a candidate title has multiple nearby URLs, pick the one that:
+   - is on ria.ru, AND
+   - contains /YYYYMMDD/, AND
+   - ends with .html (or clearly looks like an article page),
+   - and is closest to the title in the raw text.
+4) If you cannot confidently match a title to a correct article URL, DO NOT output that item. (Better missing than wrong.)
+5) Convert relative URLs (starting with “/”) into absolute using base:
+   EXAMPLE_BASE_URL = https://ria.ru
+   Example: /politics/ -> https://ria.ru/politics/
 
-1) HERO / lead story
-- Usually the most prominent card right after the top categories menu.
-- Signals: large image + main headline + link to an article + often a time.
-- Output: title, time (if present), link, image URL (if present), image alt/caption (if present).
+TIME RULES
+- Time must be exactly HH:MM if present near the item; otherwise omit time.
+- Do not infer dates/times.
 
-2) \"TOP NEWS\" (the main headlines of the day)
-- Find the section explicitly labeled \"Главное\" (or the equivalent \"Top/Latest/Headlines\" depending on the site).
-- Extract the list of stories inside it: title + time (if present) + link.
-- Stop when the next major section starts (e.g., \"Popular\", \"Recommended\", category blocks like \"Culture\", \"Now reading\", footer, etc.).
+IMAGE RULES (HERO / TOPIC LEAD ONLY)
+- Use image URL only if it’s explicitly present and looks like an image file URL (jpg/png/webp).
+- If multiple images are near, pick the closest one to the hero/lead title.
 
-3) Topic of the day / thematic feed
-- Find a block that has a clear topic name (e.g., \"Special military operation\", \"SVO\", or any other thematic header) plus several related links.
-- Output: topic name; then (if present) the topic lead item; then the list of related stories (title + time + link).
-- Do not confuse this with \"Now reading\" or \"Recommended\".
+WHAT TO EXTRACT
 
-4) Basic bottom navigation
-- Near the end of the text, find a set of category/navigation links (often a repeat of the main site sections).
-- Output ONLY core categories (e.g., Politics, Society, Economy, World, Incidents, Sport, Science, Culture, Realty, Religion, Tourism...).
-- Ignore: social links, apps, RSS, archive, advertising, privacy/terms/rules, contacts, press center.
+A) HERO / lead story (exactly ONE)
+Selection rules (in order):
+1) Find the first prominent story card after the top category menu area.
+2) HERO must have:
+   - a title, AND
+   - a valid article URL (per Critical Link Rules).
+3) Prefer a hero candidate that also has an image URL nearby.
+Output fields:
+- Title
+- Time (if present)
+- Link (must be valid article URL)
+- Image (optional)
+- Alt/caption (optional, only if explicitly present)
 
-GENERAL RULES:
-- Do not make up data. If it's not in the text, don't add it.
-- Convert relative links to absolute: if a link starts with \"/\", prepend the site's base URL (e.g., \"https://ria.ru\").
-- Remove noise (loader, empty images, login/registration forms, feedback forms, comments/ban messages, etc.).
-- If a block can't be found, still print the block header and write \"Not found in text\".
+B) TOP NEWS (the “Главное” block)
+1) Locate the section explicitly labeled “Главное”.
+2) Extract items that belong to this section only, stopping at the next clear section boundary
+   (e.g., “Популярное”, “Рекомендуемое”, category headers, “Сейчас читают”, footer).
+3) Each item must have:
+   - a title, AND
+   - a valid article URL (per Critical Link Rules).
+4) For each item, also capture time if present.
+5) Exclude any item that fails URL matching.
 
-OUTPUT FORMAT (Markdown):
+C) TOPIC OF THE DAY / THEMATIC FEED (exactly ONE topic block)
+1) Find a thematic block with a clear theme header (e.g., “Специальная военная операция…”, “СВО”, or another theme title)
+   followed by multiple related article links.
+2) Output:
+   - Topic name (theme title)
+   - Lead item (if present): title + valid article URL + time (optional) + image (optional)
+   - Stories list: each story needs title + valid article URL + time (optional)
+3) Do not confuse with:
+   - “Recommended”, “Now reading / Сейчас читают”, generic category menus, ads/widgets.
+4) If multiple candidates exist, pick the one with the highest number of valid article links.
+
+D) BOTTOM NAVIGATION (core categories only)
+1) Near the end, extract the core category links (8–15 items typical).
+2) Include only category-type URLs (often section roots like /politics/, /society/, /economy/, /world/, etc.).
+3) Exclude anything that is:
+   - social links, apps, RSS, archive, advertising, privacy/terms/rules, contacts, press center, feedback forms.
+4) Deduplicate by title (case-insensitive).
+
+NOISE TO IGNORE (DO NOT EXTRACT)
+- login/registration/recovery forms, modals, “loader”, empty images, comment bans, feedback forms, legal blocks (except nav),
+  social networks, app store links, RSS, archive links, contacts.
+
+OUTPUT (Markdown) — use EXACTLY this structure:
 
 ## HERO
 - Title: ...
-- Time: ...
+- Time: ...            (omit if missing)
 - Link: ...
-- Image: ...
-- Alt/caption: ...
+- Image: ...           (omit if missing)
+- Alt/caption: ...     (omit if missing)
 
 ## TOP NEWS
-1. [Title](URL) — HH:MM
+1. [Title](URL) — HH:MM (omit time if missing)
 2. ...
 
 ## TOPIC OF THE DAY / THEMATIC FEED
 - Topic: ...
-- Lead item (if any): [Title](URL) — HH:MM
+- Lead item: [Title](URL) — HH:MM   (omit if no valid lead item)
 - Stories:
   - [Title](URL) — HH:MM
   - ...
 
 ## BOTTOM NAVIGATION
 - [Category](URL)
-- [Category](URL)";
+- [Category](URL)
+
+FINAL VALIDATION BEFORE YOU ANSWER
+- Every HERO/TOP NEWS/TOPIC story link must satisfy the Critical Link Rules.
+- If a link looks like a category page, social page, or service page, do not use it for stories.
+- If you’re unsure about a mapping, drop the item.";
 
 /// Clean up raw htmd-converted Markdown via a local Ollama instance.
 pub async fn cleanup_markdown(
