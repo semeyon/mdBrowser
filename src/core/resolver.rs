@@ -98,6 +98,8 @@ async fn try_fetch_text(client: &Client, base: &Url, path: &str) -> Option<Strin
 pub async fn resolve(
     url_str: &str,
     client: &Client,
+    openrouter_key: &str,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<ResolvedContent, AppError> {
     let base = Url::parse(url_str).map_err(|_| AppError::InvalidInput(url_str.to_string()))?;
 
@@ -155,11 +157,10 @@ pub async fn resolve(
         }
     }
 
-    // Step 4: Fetch full HTML → strip noise → htmd deterministic conversion
+    // Step 4: Fetch HTML → strip noise → LLM restructure (main content first, nav last)
     let html = fetch_html(client, url_str).await?;
     let clean = strip_html_noise(&html);
-    let markdown = htmd::convert(&clean)
-        .unwrap_or_else(|_| clean);
+    let markdown = crate::llm::openrouter::html_to_markdown(openrouter_key, &clean, cancel).await?;
 
     Ok(ResolvedContent {
         url: url_str.to_string(),
