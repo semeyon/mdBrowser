@@ -5,7 +5,7 @@ use ollama_rs::Ollama;
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_MODEL: &str = "gemma3:latest";
+const DEFAULT_MODEL: &str = "gpt-oss:20b";
 const LLM_TIMEOUT_SECS: u64 = 40;
 
 /// Maximum characters of Markdown sent to the LLM (~6k tokens).
