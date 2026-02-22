@@ -11,6 +11,7 @@ pub enum ContentSource {
     Readme,
     DocsMd,
     HtmlViaLlm,
+    HtmlViaHtmd,
     Search,
 }
 
@@ -21,7 +22,8 @@ impl ContentSource {
             ContentSource::DirectMd => ".md",
             ContentSource::Readme => "README.md",
             ContentSource::DocsMd => "docs/*.md",
-            ContentSource::HtmlViaLlm => "HTML→htmd",
+            ContentSource::HtmlViaLlm => "HTML→LLM",
+            ContentSource::HtmlViaHtmd => "HTML→htmd",
             ContentSource::Search => "tavily",
         }
     }
@@ -166,16 +168,19 @@ pub async fn resolve(
         });
     }
 
-    // Step 4: Fetch HTML → strip noise → LLM restructure (main content first, nav last)
+    // Step 4: Fetch HTML → strip noise → LLM restructure, htmd on failure
     let html = fetch_html(client, url_str).await?;
     let clean = strip_html_noise(&html);
-    let markdown = crate::llm::openrouter::html_to_markdown(openrouter_key, &clean, cancel).await?;
 
-    Ok(ResolvedContent {
-        url: url_str.to_string(),
-        markdown,
-        source: ContentSource::HtmlViaLlm,
-    })
+    let (markdown, source) = match crate::llm::openrouter::html_to_markdown(openrouter_key, &clean, cancel).await {
+        Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
+        _ => {
+            let md = htmd::convert(&clean).unwrap_or_else(|_| clean);
+            (md, ContentSource::HtmlViaHtmd)
+        }
+    };
+
+    Ok(ResolvedContent { url: url_str.to_string(), markdown, source })
 }
 
 /// Remove script/style/noscript/svg blocks from HTML before passing to htmd.
