@@ -5,12 +5,14 @@ use openrouter_rs::{Message, OpenRouterClient};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const LLM_TIMEOUT_SECS: u64 = 20;
+const LLM_TIMEOUT_SECS: u64 = 40;
 
 const MODEL: &str = "arcee-ai/trinity-large-preview:free";
 
-/// Maximum characters of Markdown sent to the LLM.
-const MAX_MD_CHARS: usize = 60_000;
+/// Maximum characters of Markdown sent to the LLM (~6k tokens).
+const MAX_MD_CHARS: usize = 24_000;
+/// Cap LLM output to avoid runaway generation.
+const MAX_OUTPUT_TOKENS: u32 = 2048;
 
 const SYSTEM_PROMPT: &str = "\
 You are a Markdown editor cleaning up a web page converted from HTML.
@@ -53,6 +55,7 @@ pub async fn cleanup_markdown(
             Message::new(Role::User, truncated),
         ])
         .temperature(0.0)
+        .max_tokens(MAX_OUTPUT_TOKENS)
         .build()
         .map_err(|e| AppError::LlmError(e.to_string()))?;
 
