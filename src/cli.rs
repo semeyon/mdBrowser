@@ -22,8 +22,8 @@ pub enum Command {
     Dump {
         /// URL to fetch
         url: String,
-        /// Output file (default: dump.md)
-        #[arg(short, long, default_value = "dump.md")]
-        output: String,
+        /// Output file (default: <domain>_<timestamp>.md)
+        #[arg(short, long)]
+        output: Option<String>,
     },
 }

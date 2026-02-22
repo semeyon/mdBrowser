@@ -16,7 +16,7 @@ async fn main() {
         .expect("Failed to build HTTP client");
 
     if let Some(Command::Dump { url, output }) = &cli.command {
-        run_dump(&client, url, output).await;
+        run_dump(&client, url, output.as_deref()).await;
         return;
     }
 
@@ -39,7 +39,7 @@ async fn main() {
     }
 }
 
-async fn run_dump(client: &Client, url: &str, output: &str) {
+async fn run_dump(client: &Client, url: &str, output: Option<&str>) {
     use cbrowser::core::resolver::classify_input;
 
     // Normalise bare domains like `github.com`
@@ -50,6 +50,19 @@ async fn run_dump(client: &Client, url: &str, output: &str) {
             std::process::exit(1);
         }
     };
+
+    // Build output filename: <domain>_<unix_timestamp>.md
+    let output_path = output.map(|s| s.to_string()).unwrap_or_else(|| {
+        let domain = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.replace('.', "_")))
+            .unwrap_or_else(|| "dump".to_string());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        format!("{}_{}.md", domain, ts)
+    });
 
     eprintln!("Fetching {}…", url);
     let html = match client.get(&url).send().await {
@@ -65,8 +78,8 @@ async fn run_dump(client: &Client, url: &str, output: &str) {
     let clean = cbrowser::core::resolver::strip_noise(&html);
     let markdown = htmd::convert(&clean).unwrap_or_else(|_| clean);
 
-    match std::fs::write(output, &markdown) {
-        Ok(_) => eprintln!("Saved {} bytes → {}", markdown.len(), output),
-        Err(e) => { eprintln!("Failed to write {}: {}", output, e); std::process::exit(1); }
+    match std::fs::write(&output_path, &markdown) {
+        Ok(_) => eprintln!("Saved {} bytes → {}", markdown.len(), output_path),
+        Err(e) => { eprintln!("Failed to write {}: {}", output_path, e); std::process::exit(1); }
     }
 }
