@@ -77,7 +77,11 @@ pub async fn cleanup_markdown(
         .unwrap_or_else(|_| DEFAULT_MODEL.to_string());
 
     let truncated = if markdown.len() > MAX_MD_CHARS {
-        &markdown[..MAX_MD_CHARS]
+        let mut end = MAX_MD_CHARS;
+        while !markdown.is_char_boundary(end) {
+            end -= 1;
+        }
+        &markdown[..end]
     } else {
         markdown
     };
