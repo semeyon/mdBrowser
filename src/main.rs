@@ -75,8 +75,10 @@ async fn run_dump(client: &Client, url: &str, output: Option<&str>) {
     };
 
     eprintln!("Converting HTML → Markdown…");
+    let (title, description) = cbrowser::core::resolver::extract_meta(&html);
+    let header = cbrowser::core::resolver::meta_header(title.as_deref(), description.as_deref());
     let clean = cbrowser::core::resolver::strip_noise(&html);
-    let markdown = htmd::convert(&clean).unwrap_or_else(|_| clean);
+    let markdown = format!("{}{}", header, htmd::convert(&clean).unwrap_or_else(|_| clean));
 
     match std::fs::write(&output_path, &markdown) {
         Ok(_) => eprintln!("Saved {} bytes → {}", markdown.len(), output_path),

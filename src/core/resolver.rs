@@ -159,9 +159,12 @@ pub async fn resolve(
     status!(stx, "Fetching HTML…");
     let html = fetch_html(client, url_str).await?;
 
+    let (title, description) = extract_meta(&html);
+    let header = meta_header(title.as_deref(), description.as_deref());
+
     status!(stx, "Converting HTML → Markdown…");
     let clean_html = strip_html_noise(&html);
-    let raw_md = htmd::convert(&clean_html).unwrap_or_else(|_| clean_html);
+    let raw_md = format!("{}{}", header, htmd::convert(&clean_html).unwrap_or_else(|_| clean_html));
 
     status!(stx, "Cleaning up with Ollama (gemma3)…");
     let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(&raw_md, cancel).await {
@@ -204,6 +207,58 @@ fn strip_html_noise(html: &str) -> String {
         .get_or_init(|| regex_lite::Regex::new(r"(?i)<svg(\s[^>]*)?>[\s\S]*?</svg>").unwrap())
         .replace_all(&s, "")
         .into_owned()
+}
+
+/// Extract `<title>` and `<meta name="description">` from raw HTML.
+/// Returns (title, description), either may be None if not found.
+pub fn extract_meta(html: &str) -> (Option<String>, Option<String>) {
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    static DESC1: OnceLock<Regex> = OnceLock::new(); // name then content
+    static DESC2: OnceLock<Regex> = OnceLock::new(); // content then name
+
+    let title = TITLE
+        .get_or_init(|| Regex::new(r"(?i)<title[^>]*>([^<]+)</title>").unwrap())
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let description = DESC1
+        .get_or_init(|| {
+            Regex::new(r#"(?i)<meta[^>]+name\s*=\s*"description"[^>]+content\s*=\s*"([^"]+)""#)
+                .unwrap()
+        })
+        .captures(html)
+        .or_else(|| {
+            DESC2
+                .get_or_init(|| {
+                    Regex::new(
+                        r#"(?i)<meta[^>]+content\s*=\s*"([^"]+)"[^>]+name\s*=\s*"description""#,
+                    )
+                    .unwrap()
+                })
+                .captures(html)
+        })
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    (title, description)
+}
+
+/// Build a metadata header string from title and description.
+pub fn meta_header(title: Option<&str>, description: Option<&str>) -> String {
+    let mut header = String::new();
+    if let Some(t) = title {
+        header.push_str(&format!("title: {}\n", t));
+    }
+    if let Some(d) = description {
+        header.push_str(&format!("description: {}\n", d));
+    }
+    if !header.is_empty() {
+        header.push('\n');
+    }
+    header
 }
 
 /// Request the URL with Accept: text/markdown, text/plain.
