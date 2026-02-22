@@ -1,40 +1,39 @@
 use crate::error::AppError;
 use openrouter_rs::api::chat::ChatCompletionRequest;
-use openrouter_rs::{Message, OpenRouterClient};
 use openrouter_rs::types::Role;
+use openrouter_rs::{Message, OpenRouterClient};
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_MODEL: &str = "mistralai/mistral-small-3.1-24b-instruct:free";
+const MODEL: &str = "z-ai/glm-4.5-air:free";
 
-/// Maximum characters of cleaned HTML sent to the LLM (~15k tokens for most models).
-const MAX_HTML_CHARS: usize = 60_000;
+/// Maximum characters of Markdown sent to the LLM.
+const MAX_MD_CHARS: usize = 60_000;
 
 const SYSTEM_PROMPT: &str = "\
-You are an HTML-to-Markdown converter. Given stripped HTML, output clean Markdown:
+You are a Markdown editor cleaning up a web page converted from HTML.
 
 Rules:
-- Place the MAIN CONTENT first (articles, docs, product info, body text)
-- Remove noise: ads, cookie banners, popups, duplicate boilerplate
-- If navigation menus exist, include them LAST under a \"## Navigation\" heading
-- Preserve all links as [title](url)
-- Preserve heading hierarchy (h1→#, h2→##, etc.)
+- Keep ONLY the main article content or list of articles/posts
+- Remove noise: duplicate nav links, cookie banners, ads, footers, boilerplate
+- Place any navigation links LAST under a \"## Navigation\" heading
+- Preserve all links as [title](url) — do not drop URLs
+- Preserve heading hierarchy
 - No summaries, no added commentary
 - Output Markdown only";
 
-/// Convert pre-stripped HTML to structured Markdown via OpenRouter.
-/// Races the API call against the cancellation token.
-pub async fn html_to_markdown(
+/// Clean up raw htmd-converted Markdown via OpenRouter.
+/// Sends Markdown (not HTML) — smaller payload, better LLM results.
+pub async fn cleanup_markdown(
     api_key: &str,
-    html: &str,
+    markdown: &str,
     cancel: CancellationToken,
 ) -> Result<String, AppError> {
-    let model = std::env::var("CBROWSER_LLM_MODEL")
-        .unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    let model = std::env::var("CBROWSER_LLM_MODEL").unwrap_or_else(|_| MODEL.to_string());
 
-    let truncated = if html.len() > MAX_HTML_CHARS {
-        &html[..MAX_HTML_CHARS]
+    let truncated = if markdown.len() > MAX_MD_CHARS {
+        &markdown[..MAX_MD_CHARS]
     } else {
-        html
+        markdown
     };
 
     let client = OpenRouterClient::builder()

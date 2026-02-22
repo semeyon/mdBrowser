@@ -25,8 +25,8 @@ impl ContentSource {
             ContentSource::DirectMd => ".md",
             ContentSource::Readme => "README.md",
             ContentSource::DocsMd => "docs/*.md",
-            ContentSource::HtmlViaLlm => "HTML→LLM",
-            ContentSource::HtmlViaHtmd => "HTML→htmd",
+            ContentSource::HtmlViaLlm => "htmd→LLM",
+            ContentSource::HtmlViaHtmd => "htmd",
             ContentSource::Search => "tavily",
         }
     }
@@ -156,23 +156,24 @@ pub async fn resolve(
         return Ok(ResolvedContent { url: url_str.to_string(), markdown: md, source: ContentSource::DirectMd });
     }
 
-    // Step 4: fetch HTML → strip → LLM, htmd fallback
+    // Step 4: HTML → htmd → LLM cleanup (nav last, noise stripped)
     status!(stx, "Fetching HTML…");
     let html = fetch_html(client, url_str).await?;
-    let clean = strip_html_noise(&html);
 
-    status!(stx, "Converting via LLM…");
-    let (markdown, source) = match crate::llm::openrouter::html_to_markdown(openrouter_key, &clean, cancel).await {
+    status!(stx, "Converting HTML → Markdown…");
+    let clean_html = strip_html_noise(&html);
+    let raw_md = htmd::convert(&clean_html).unwrap_or_else(|_| clean_html);
+
+    status!(stx, "Cleaning up with LLM (z-ai/glm-4.5-air)…");
+    let (markdown, source) = match crate::llm::openrouter::cleanup_markdown(openrouter_key, &raw_md, cancel).await {
         Ok(md) if !md.trim().is_empty() => (md, ContentSource::HtmlViaLlm),
         Err(e) => {
-            status!(stx, "LLM failed ({}), falling back to htmd…", e);
-            let md = htmd::convert(&clean).unwrap_or_else(|_| clean);
-            (md, ContentSource::HtmlViaHtmd)
+            status!(stx, "LLM failed ({}), using raw htmd output…", e);
+            (raw_md, ContentSource::HtmlViaHtmd)
         }
         Ok(_) => {
-            status!(stx, "LLM returned empty, falling back to htmd…");
-            let md = htmd::convert(&clean).unwrap_or_else(|_| clean);
-            (md, ContentSource::HtmlViaHtmd)
+            status!(stx, "LLM returned empty, using raw htmd output…");
+            (raw_md, ContentSource::HtmlViaHtmd)
         }
     };
 
