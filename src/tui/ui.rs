@@ -67,10 +67,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         AppMode::Loading => {
             let spinner = SPINNER[app.tick_count % SPINNER.len()];
-            Line::from(Span::styled(
-                format!(" {} Loading…   Esc to cancel", spinner),
-                Style::default().fg(Color::Yellow),
-            ))
+            let msg = if app.status_msg.is_empty() {
+                "Loading…".to_string()
+            } else {
+                app.status_msg.clone()
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", spinner),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(
+                    msg,
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "   Esc to cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
         }
         AppMode::AddressBar => Line::from(Span::styled(
             format!(" Open: {}_", app.input_buf),
